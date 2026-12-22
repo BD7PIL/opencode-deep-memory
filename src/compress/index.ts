@@ -1,6 +1,7 @@
 import type { PluginState } from "../hooks/shared-state.js";
 import type { Logger } from "../shared/log.js";
 import type { DeepCompressionStats } from "../hooks/shared-state.js";
+import type { RetentionConfig } from "../shared/compression-config.js";
 import { detectPressure } from "./pressure.js";
 import { singlePassCompress, type SinglePassStats } from "./single-pass.js";
 
@@ -12,6 +13,8 @@ interface Message {
 interface PipelineContext {
   messages: Message[];
   state: PluginState;
+  /** Typed retention table (classifier 四类 → keep/expand/delete); defaults apply when omitted. */
+  retention?: RetentionConfig;
   sessionID?: string;
   logger?: Logger;
 }
@@ -39,7 +42,13 @@ function estimateMessageTokens(msg: Message): number {
   return t;
 }
 
-function computeProtectedTail(messages: Message[]): number {
+/**
+ * Index from which the trailing protected-tail window starts: walking from
+ * the end, the first message whose cumulative token estimate reaches
+ * KEEP_RECENT_TOKENS. Exported so tests pin the SAME boundary computation
+ * the pipeline runs — no test-side re-derivation that can drift.
+ */
+export function computeProtectedTail(messages: Message[]): number {
   let tokens = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     tokens += estimateMessageTokens(messages[i]);
@@ -49,28 +58,22 @@ function computeProtectedTail(messages: Message[]): number {
 }
 
 export function runCompressionPipeline(ctx: PipelineContext): PipelineResult {
-  const { messages, state, logger } = ctx;
+  const { messages, state, retention, logger } = ctx;
   const pressure = detectPressure(messages as Array<{ info: { role: string }; parts: unknown[] }>, state.getModelContextWindow());
   state.recordInputTokens(pressure.estimatedTokens);
 
   const protectedTail = computeProtectedTail(messages);
 
-  const spStats: SinglePassStats = singlePassCompress(messages, state, protectedTail);
+  const spStats: SinglePassStats = singlePassCompress(messages, state, protectedTail, retention);
 
   const stats: DeepCompressionStats = {
     toolDedup: spStats.toolDedup,
     errorPurge: spStats.errorPurge,
-    toolOutputCompressed: spStats.toolOutputCompressed,
-    jsonCrushed: 0,
-    assistantCompressed: spStats.assistantCompressed,
-    ccrStored: spStats.ccrStored,
-    nudgeInjected: false,
     pressureLevel: pressure.level,
     estimatedTokens: pressure.estimatedTokens,
   };
 
-  const active = stats.toolDedup > 0 || stats.errorPurge > 0 || stats.toolOutputCompressed > 0 ||
-    stats.assistantCompressed > 0;
+  const active = stats.toolDedup > 0 || stats.errorPurge > 0;
   if (active) {
     logger?.debug("compress: pipeline result", { ...stats });
   } else {

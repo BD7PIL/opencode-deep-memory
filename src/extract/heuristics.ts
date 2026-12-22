@@ -2,7 +2,7 @@
  * Heuristic extraction — 5 pattern-matching extractors for checkpoint knowledge.
  *
  * No LLM calls. Pure regex + structural analysis on message parts.
- * This is the "instant layer" of dual-layer extraction (LLM consolidation is the other).
+ * Heuristic extraction over captured messages — the "instant layer" of extraction.
  */
 
 import { truncateToTokenBudget } from "../shared/tokens.js";

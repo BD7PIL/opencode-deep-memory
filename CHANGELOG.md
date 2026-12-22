@@ -1,3 +1,191 @@
+# 0.17.0-alpha — D1 + D2 batches (memory layer out; cap at capture time; compression-layer alignment)
+
+One release, two batches. They are subsections below so version-header
+extractors see a single 0.17.0-alpha entry.
+
+## D1 batch — strip the memory layer, move the cap to capture time
+
+### Removed
+
+- **The memory layer is gone.** `memory_search` / `memory_store` / `memory_forget` /
+  `memory_topic` tools, the BM25 `SearchService`, MEMORY.md consolidation sub-sessions
+  (idle + compaction paths), the first-turn auto-search whisper, the threshold /
+  emergency / post-compact nudges, and the `experimental.chat.system.transform`
+  injection (MEMORY.md + TOOL_HINT) — with their state (memory cache, pending
+  consolidation persistence, nudge counters) and their tests. `chat.message` and the
+  v2 `prompt` bridge went with the whisper; the `.pending-consolidation.json` file is
+  no longer written. Kept: `context_compress`, `deep_expand`, `memory_expand`
+  (checkpoint dump reader), checkpoint 落盘, repo-map/edit tracking.
+- **Config cleanup**: the `consolidation` option key and the
+  `DEEP_MEMORY_CONSOLIDATION{,_MAX_FAILURES,_PENDING_TIMEOUT_MS}` env vars are gone.
+  The compression subagent's agent id is now `{ compression: { agent } }` /
+  `DEEP_MEMORY_COMPRESSION_AGENT` (legacy `DEEP_MEMORY_CONSOLIDATION_AGENT` still
+  honored).
+- **Timing benchmark suite removed**: `tests/benchmark/benchmark.test.ts`
+  (`BENCH=1`-gated BM25 scale/p99 timings) benchmarked only the deleted
+  `BM25Index` search layer, so it went with it — and the weekly CI cron that
+  gated it (`schedule:` + `bench` job in ci.yml) is gone with the suite; `BENCH`
+  is no longer read anywhere.
+
+### Changed
+
+- **A-plan repositioning (cache-preserving)**: the P1 transient output cap moved from
+  `experimental.chat.messages.transform` (rewrote already-sent history = prefix break
+  every time) to `tool.execute.after` (mutates bytes the provider has never seen —
+  structurally cannot break the cache). The four-class classifier, CCR store and
+  `.tool-outputs/` original dump are reused; `deep_expand` pointer text unchanged.
+  Truncation is deterministic, applied at most once per output within the
+  bounded recent-callID window (`PROCESSED_CALL_ID_LIMIT` = 500; the marker
+  guard still skips already-pointer-marked output), and clips by code points
+  (`clip()`-style) so astral characters and CJK extension ideographs are never
+  split into lone surrogates. The v2 adapter now
+  writes the capped bytes back onto the event result (content face first —
+  `normalizeContent` ignores the string `output` when a content array exists).
+- **Checkpoint disk cap + rotation**: `checkpoint.raw.json` is capped at 20MB per
+  file (over-cap dumps keep the newest messages, stay valid JSON, and record a
+  `truncation` block; a single oversized message is clipped surrogate-safely);
+  previous dumps rotate into `.deep-memory/checkpoints/` and only the newest 3
+  dumps survive on disk. Heuristics extraction still runs on the full in-memory
+  list — the cap bounds only the disk backup, never compression behavior. When a
+  dump was truncated, `checkpoint.md` records one `已截断` line with the dump pointer.
+  (20MB / 3 dumps are the defaults the owner ratified on 2026-12-22.)
+- **`/checkpoint` command** downgraded to read-only inspection of the checkpoint
+  artifacts.
+- **e2e/verification scripts** reworked for the stripped surface (`e2e-real-bugs`
+  retired — its regressions were all memory-layer); `verify:release` = verify + e2e:v2.
+
+### Added
+
+- `src/hooks/tool-execute-after.ts` (capture-time cap), `src/extract/checkpoint-store.ts`
+  (dump cap + rotation), `src/shared/compression-config.ts`; tests for the cap
+  (determinism / once-per-output / CJK surrogate boundary) and the disk cap
+  (truncation, rotation retention, checkpoint.md record).
+- README section **与 reeve 共存**: hook registration order convention (deep-memory
+  after reeve) and byte-passing semantics for `tool.execute.after` / `context`.
+  A counterpart section exists in `reeve/README.md`「与 deep-memory 0.17 共存」,
+  but it is separately maintained and currently lags (see the README scope note:
+  it still mentions removed O17 aging-out error truncation, a nonexistent
+  path 6 duplicate call, and omits attachment-only trailing user messages).
+
+## D2 batch — compression-layer alignment (H8 方案 B 批次 2 / H9)
+
+### Changed
+
+- **Typed retention table (D2 ①)**: the classifier's four classes
+  (transient / stale / summarize / preserve) are now an explicit config table —
+  each row takes `keep` / `expand` / `delete`. Defaults reproduce the shipped
+  safe behavior on the three paths the table governs (transient=expand,
+  stale=delete, summarize=expand, preserve=keep; `preserve` is keep-only).
+  Configured via the plugin options tuple
+  (`compression.retention.*`, v1) or `DEEP_MEMORY_RETENTION_{TRANSIENT,STALE,SUMMARIZE,PRESERVE}`
+  env vars (v2 hosts). `preserve=delete` and `preserve=expand` are coerced to
+  `keep` — decision-bearing outputs are never destroyed or rewritten.
+  Documented in README ("Typed retention table").
+- **Per-turn pruning boundary redrawn (D2 ②)**: only old tool results and old
+  error details may be cleaned. The LLMLingua-style assistant-text line filter
+  (`compressAssistantText`) is gone — assistant prose is decision text and is
+  never rewritten by the automatic per-turn paths (the agent-requested
+  `context_compress` application may replace it with a reversible marker).
+  Error-detail purge keeps the error string and the engine-real identifying
+  inputs of the built-in tools (command / workdir / filePath / offset / limit /
+  path / include / pattern / query / url / prompt / description / subagent_type /
+  task_id / operation / line / character / server / uri / tool / error — lsp,
+  read, the `invalid` validation tool and the MCP
+  resource tools included; `apply_patch` joins the protected tools, so its
+  input incl. patchText never reaches the purge). The allow-list is KEY-based,
+  not per-tool: tools outside the known parameter face keep only colliding
+  keys plus their error string. Purge no longer reaches into the protected
+  tail (zones are byte-inviolate). Inline `<thinking>`-tag stripping (O19)
+  removed with it.
+- **Per-turn output capping removed entirely (类盲帽收编, D2 ② follow-up)**:
+  oversized summarize outputs are now capped once at capture time
+  (`tool.execute.after`, same DEFAULT_CAPS sizes, CCR + `.tool-outputs/` dump),
+  alongside the transient line-window cap — the per-turn pipeline
+  (`single-pass`) never CAPS/truncates mid-history output bytes. The other
+  declared history-rewriting paths remain, each firing on its own event: the
+  boundary-② cleaners (old-error input purge, superseded-duplicate marking),
+  the owner-accepted injected-noise removal (path 2), the
+  wire-correctness pairing pin, and the G9 proactive annotation. No claim is
+  made that a session with no error/duplicate events stays byte-identical —
+  only the cap class has stopped rewriting old output bytes.
+  `preserve` outputs are keep-only (never capped at capture, never rewritten).
+- **O17 removed — old tool-error truncation is gone (cache-first, quant-verified
+  2026-12-22)**: the per-turn path that rewrote an old `tool` part whose
+  `state.error.length` exceeded 100 UTF-16 code units to its first 100 code
+  units + `... [truncated]` (and its `tool_errors_truncated` stats counter) is removed.
+  Synthetic quant over a 36-turn session measured its cost as two one-time
+  rewrites (turns 10/18, 141/123 bytes, 264 B total). It was NOT the last path
+  rewriting already-sent history — the declared boundary-② cleaners
+  (old-error input purge, superseded-duplicate marking), the owner-accepted
+  injected-noise removal (path 2), pairing pin and G9 annotation still rewrite
+  sent bytes on their own events (see the entry above). O17 was removed because it
+  fired on aging alone, with no agent request and no new noise/duplicate event.
+  Error strings now stay byte-identical in every zone (head, tail, cleanable
+  zone); nothing in `messages.transform` rewrites `state.error`.
+- **stale=expand keeps the pre-edit original on both channels**: the
+  context_compress application now persists the original to `.tool-outputs/`
+  (`stageOriginalOutput`, 原文预落盘) before marking `[OUTDATED …]`, and
+  mirrors it into CCR — deep_expand is the pointer, the dump the durable copy.
+- **CCR lazy-sweep threshold aligned with the retrieval TTL (③)**: the
+  in-memory sweep now evicts at 30min, matching `ccr.ts`'s `CCR_TTL_MS` —
+  `deep_expand`'s documented window (previously the sweep destroyed entries at
+  5min while the TTL still promised 30).
+- **O15 deprecated (D2 ③, cache-first)**: the per-turn strip of
+  reasoning/thinking parts from assistant messages aging out of the protected
+  tail — plus the openrouter `reasoning_details` metadata strip — is gone. A
+  strip keyed on tail-aging rewrote fresh bytes every turn (GLM effort=max ⇒
+  reasoning on every assistant turn): a standing per-turn cache break. Moving
+  the strip to the compaction boundary is not expressible on the v1 compacting
+  face (`{sessionID}` → `{context, prompt}`; the host builds the compaction
+  request from its own store), so the whole path was removed per the owner's
+  directive; reasoning now survives until the host's own compaction destroys it
+  with the rest of the pre-summary history. The pairing pin no longer treats
+  reasoning as non-substantive (0.16.14's special case existed only for the
+  stripper).
+- **Compacting hook downgraded to checkpoint-only (D2 ④)**: the 1,397B
+  structured compaction prompt replacement and the G3 5-file post-compact
+  re-injection chain are removed. The hook now captures `checkpoint.md` +
+  `checkpoint.raw.json` (capped + rotated) and pushes exactly one stable index
+  line (`Prior conversation archived to …`). The native summary runs unbundled
+  — the wrapper maintenance surface is gone (H9-D4).
+
+### Added
+
+- `src/compress/placeholder.ts` — frozen destructive-clear infrastructure,
+  **built but not wired** (D2 ⑤): `placeholderFor` renders byte-idempotent
+  placeholders (no timestamps / turn numbers / length drift / classification
+  verdicts in the input shape — H9-Q4), `stageOriginalOutput` persists the full
+  original to `.tool-outputs/` before any inline replacement. The
+  clear_tool_uses-style trigger scheduler remains frozen (GLM invalidation
+  recompute pricing unobtainable — H8 B.2 owner ruling), so no production
+  call site invokes `placeholderFor`; `stageOriginalOutput` has two production
+  callers today — the `stale: "expand"` retention action (messages.transform)
+  and the capture-time summarize cap (tool.execute.after).
+- README section **中文安全声明**: pure heuristic byte rules only; no
+  English supervised/learned compressor (arXiv 2608.26175).
+- Tests: placeholder byte-idempotence lock, typed-retention resolver matrix,
+  per-turn boundary (decision text / error evidence / tail-zone inviolate),
+  post-O15 wire pairing, checkpoint-only compacting, 10-turn mid-history byte
+  constancy, structure-heavy dump-cap precision.
+- D3 batch: `placeholderFor` / `outputHash` / `originalDumpPath` /
+  `stageOriginalOutput` re-exported from the plugin entry so the SHIPPED bundle
+  carries the frozen-infra primitives verifiably; `e2e:v2` extended 38 → 50
+  checks — capture-time cap on a real engine `glob` (provider never sees the
+  original bytes, pointer → dump linkage), 4-compaction rotation to exactly
+  `CHECKPOINT_KEEP` = 3 dumps, compacting checkpoint-only (`prompt=none`,
+  retired structured prompt on no request, index line on the compaction call),
+  and placeholder byte-idempotence asserted against `dist/index.js`.
+
+### Removed
+
+- `src/extract/summarize.ts` (`STRUCTURED_COMPACTION_PROMPT` + `HANDOFF_PREFIX`)
+  — unused after the checkpoint-only downgrade; `tests/hooks/post-compact-reinject.test.ts`
+  — the G3 chain it covered is gone.
+- Dead stats fields: `DeepCompressionStats.nudgeInjected` / `jsonCrushed`
+  (always-zero since the memory-layer strip) and
+  `toolOutputCompressed` / `ccrStored` (their only producer was the removed
+  per-turn cap).
+
 # 0.16.14 — the pin no longer trusts reasoning parts to survive
 
 ## Fixed
@@ -19,25 +207,14 @@
   0.16.11 reasoning guard covered one trigger (reasoning stripping); this
   release makes the invariant unconditional: any assistant message with tool
   parts but only whitespace text gets a minimal non-whitespace text part
-  ("(tool call)") appended — first thing in the transform, over ALL
-  messages including the protected head and short conversations. The live
-  orphan sat exactly there: inside the protected head, created by the
-  engine's own compaction boundary (14:18), which is why 0.16.11's
-  mid-zone-only pin did not clear it.
-
-# 0.16.13 — tool-bearing assistants are pinned to the wire
-
-## Fixed
-
-- **Assistants carrying tool parts can no longer fall off the wire.** The
-  0.16.11 reasoning guard covered one trigger (reasoning stripping); this
-  release makes the invariant unconditional: any assistant message with tool
-  parts but only whitespace text gets a minimal non-whitespace text part
-  ("(tool call)") appended, so the engine's wire conversion can never drop
-  the message while its tool results still emit. Verified live on EL7 after
-  both fixes: a DeepSeek turn on the previously-poisoned session still failed
-  with the orphan error, the pin deployed, and the next turn is the deciding
-  capture.
+  ("(tool call)") appended — first thing in the transform, over ALL messages
+  including the protected head and short conversations, so the engine's wire
+  conversion can never drop the message while its tool results still emit.
+  The live orphan sat exactly there: inside the protected head, created by
+  the engine's own compaction boundary (14:18), which is why 0.16.11's
+  mid-zone-only pin did not clear it. Verified live on EL7 after both fixes:
+  a DeepSeek turn on the previously-poisoned session still failed with the
+  orphan error, the pin deployed, and the next turn is the deciding capture.
 
 # 0.16.11 — reasoning stripping can no longer orphan tool results
 

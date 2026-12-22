@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "opencode-deep-memory",
-  "version": "0.16.14",
+  "version": "0.17.0-alpha",
   "license": "MIT",
   "host": {
     "node": ">=20",
@@ -9,7 +9,7 @@
     "arch": ["x64", "arm64"]
   },
   "enginePlugin": {
-    "spec": "@bd7pil/opencode-deep-memory@0.16.5",
+    "spec": "@bd7pil/opencode-deep-memory@0.17.0-alpha",
     "kind": "package",
     "entry": "~/.ocrc/components/opencode-deep-memory/node_modules/@bd7pil/opencode-deep-memory",
     "requiresPeer": []

@@ -6,7 +6,7 @@
  * bodies (verified in engine source — the prompt payload schema has no agent
  * key). A session created without an agent runs the host's default-agent chain
  * instead, which on oh-my-openagent hosts resolves to an orchestrator persona
- * ("foreman") that fights the consolidation prompt. Asking first turns that
+ * ("foreman") that fights the compression prompt. Asking first turns that
  * silent substitution into an explicit, logged skip.
  *
  * Never blocks on uncertainty: a missing list face, an unrecognized payload
@@ -54,7 +54,7 @@ export async function probeAgent(client: unknown, agent: string): Promise<boolea
       if (ids.length === 0) continue;
       return ids.includes(agent);
     } catch {
-      // Try the next face; a broken probe must not disable consolidation.
+      // Try the next face; a broken probe must not disable the spawn.
     }
   }
   return null;

@@ -1,7 +1,29 @@
 import { createHash } from "node:crypto";
 import type { PluginState } from "../hooks/shared-state.js";
 
-const CCR_TTL_MS = 30 * 60 * 1000;
+/**
+ * Retrieval TTL for CCR entries — deep_expand's documented 30-minute window
+ * (README "Recovery surfaces and their limits": in-process cache only, TTL
+ * 30 minutes, LRU-evicted above 200 entries, never reads disk). Exported so
+ * the in-memory lazy sweep in PluginState.ccStore reuses the SAME constant
+ * instead of a drifting literal.
+ */
+export const CCR_TTL_MS = 30 * 60 * 1000;
+
+/**
+ * The exact deep_expand pointer DM injects: `deep_expand("<24-hex>")`
+ * (ccrStore hashes are sha256 hex sliced to 24 chars; placeholder hashes use
+ * the same width). Matching the COMPLETE pointer form — not the bare
+ * substring "deep_expand(" — keeps the already-capped / already-marked guards
+ * from skipping outputs that merely mention the function name (a README read
+ * or source file view, for example).
+ */
+export const CCR_MARKER_RE = /deep_expand\("[0-9a-f]{24}"\)/;
+
+/** True when `text` carries a DM-injected `deep_expand("<hash>")` pointer. */
+export function hasCcrMarker(text: string): boolean {
+  return CCR_MARKER_RE.test(text);
+}
 
 export function ccrStore(
   state: PluginState,
@@ -9,6 +31,7 @@ export function ccrStore(
   compressed: string,
   toolName?: string,
   callID?: string,
+  opts?: { outdated?: boolean },
 ): string {
   const hash = sha256(original).slice(0, 24);
   state.ccStore(hash, {
@@ -18,6 +41,7 @@ export function ccrStore(
     createdAt: Date.now(),
     toolName,
     callID,
+    ...(opts?.outdated ? { outdated: true } : {}),
   });
   return hash;
 }

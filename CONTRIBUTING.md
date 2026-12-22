@@ -1,9 +1,11 @@
 # Contributing to opencode-deep-memory
 
-`@bd7pil/opencode-deep-memory` gives an opencode engine persistent memory:
-capture-time limits, stale-read rewriting, a byte-stable `MEMORY.md` for the
-system prompt, hybrid retrieval, consolidation and agent-initiated compression.
-It supports both opencode v1 and v2.
+`@bd7pil/opencode-deep-memory` gives an opencode engine rule-based context
+cleanup and recoverable compression: a capture-time output cap that preserves
+the provider prompt-cache prefix, per-turn pruning with a redrawn boundary,
+agent-initiated compression, and a size-capped, rotated checkpoint dump that
+keeps originals recoverable. The memory layer (`MEMORY.md`, hybrid retrieval,
+consolidation) was removed in 0.17.0-alpha. It supports both opencode v1 and v2.
 
 ## Setup
 
@@ -23,8 +25,7 @@ npm run typecheck
 npm run build             # tests load the built dist on purpose
 npm test
 npm run smoke
-npm run e2e:real-bugs     # regressions that once shipped through green unit tests
-npm run e2e:v2            # real opencode v2 engine against a stub LLM (38 checks)
+npm run e2e:v2            # real opencode v2 engine against a stub LLM (50 checks)
 ```
 
 On a real release also run `npm run verify:release`, which adds the v2 gate to
@@ -37,9 +38,7 @@ the full sequence. CI runs all of the above plus the coverage gate below.
 the tests that raised it — never lower one to make a red run green. The floor
 is anchored to node 24 — the unified main line across the three repos (dev
 machine, CI gate leg and the engine runtime all run 24); CI's node-20 leg is an
-engines-floor compatibility check and does not run coverage. A weekly CI cron
-also runs `BENCH=1 npm test` for the timing benchmark suite, which is skipped
-on PRs on purpose (loose timing assertions flake on loaded machines).
+engines-floor compatibility check and does not run coverage.
 
 ## Tests and fixtures
 
@@ -78,5 +77,5 @@ on PRs on purpose (loose timing assertions flake on loaded machines).
 ## Pull requests
 
 - One logical change per commit; describe the failure it fixes.
-- CI must be green (lint, typecheck, tests, smoke, real-bug e2e, v2 engine).
+- CI must be green (lint, typecheck, tests, smoke, v2 engine).
 - By contributing you agree your changes are licensed under the MIT License.

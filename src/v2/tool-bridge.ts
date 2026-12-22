@@ -10,10 +10,9 @@
  *
  * v2 composes the LLM-facing name as `${namespace}_${name}`, so splitting the
  * v1 key on its first underscore reproduces the v1 name byte for byte:
- * `memory_search` -> namespace "memory" + name "search". Keeping the bare
- * names matters because the frozen TOOL_HINT in the system prompt tells the
- * agent to call `memory_search(...)`, `memory_store(...)` and friends; a
- * prefixed name would silently invalidate that guidance.
+ * `memory_expand` -> namespace "memory" + name "expand". Keeping the bare
+ * names matters because docs and tool references cite them verbatim; a
+ * prefixed name would silently break that.
  */
 import { tool } from "../shared/tool.js";
 import type { V2ToolEditor, V2ToolInfo } from "./v2-types.js";

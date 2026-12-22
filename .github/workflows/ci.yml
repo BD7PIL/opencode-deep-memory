@@ -5,11 +5,9 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
-  schedule:
-    # 每周一 04:00 UTC：跑基准套件（BENCH=1 解锁 tests/benchmark）。基准有
-    # 时间断言，不适合 PR 路径（加载中的 CI 机器会晃），但也绝不能烂掉——
-    # 这条 cron 是它的看门人。
-    - cron: "0 4 * * 1"
+  # The weekly benchmark cron (BENCH=1 npm test) was removed with the 0.17
+  # memory layer: its only subject was the BM25 search-layer timing suite
+  # (tests/benchmark/benchmark.test.ts), which is gone too.
 
 env:
   # opencode v2 引擎版本：一处定义。scripts/e2e-v2-lab.mjs 读它做默认值，
@@ -86,13 +84,10 @@ jobs:
       - name: Smoke test
         run: npm run smoke
 
-      # The v0.14.1 production-bug trio shipped through green unit tests —
-      # the real-E2E regression script is the gatekeeper and belongs in CI.
-      # Main line only: these boot real processes, and 24 is the line the
-      # engine actually runs on.
-      - name: Real-bug regression (v0.14.1 trio)
-        if: matrix.node-version == 24
-        run: npm run e2e:real-bugs
+      # The v0.14.1 real-bug regression script was removed with the 0.17
+      # memory layer — all three bugs it guarded lived in memory_* tool /
+      # MEMORY.md / consolidation code that no longer exists. The engine-level
+      # gate below (e2e:v2) now carries the release checks.
 
       # The v2 adapter's contract lives in the ENGINE, not in the published SDK
       # types: tools only reach the agent through ctx.tool.transform with a
@@ -111,20 +106,3 @@ jobs:
       - name: v2 real-engine E2E gate
         if: matrix.node-version == 24
         run: npm run e2e:v2
-
-  # Weekly only (see `schedule:` at the top): the benchmark suite with its
-  # timing assertions. Keeps the numbers honest without taxing PR runs.
-  # Node 24: benchmark numbers should describe the line the engine runs on.
-  bench:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24
-      - run: npm ci
-      - run: npm run build
-      - name: Benchmark suite (BENCH=1)
-        run: BENCH=1 npm test

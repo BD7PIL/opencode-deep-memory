@@ -18,6 +18,8 @@ export interface RenderArgs {
   tokenEstimate: number;
   result: HeuristicResult;
   foldedContext?: string;
+  /** Pre-rendered 已截断 line when the raw dump exceeded the disk cap. */
+  rawDumpTruncationLine?: string;
 }
 
 /**
@@ -85,6 +87,14 @@ export function renderCheckpoint(args: RenderArgs): string {
   if (args.foldedContext) {
     lines.push("## Folded File Context");
     lines.push(args.foldedContext);
+    lines.push("");
+  }
+
+  // Disk-cap record: one line when the raw dump had to be truncated to fit the
+  // per-file 20MB cap. The dump pointer doubles as the recovery path.
+  if (args.rawDumpTruncationLine) {
+    lines.push("## Raw Dump");
+    lines.push(args.rawDumpTruncationLine);
     lines.push("");
   }
 

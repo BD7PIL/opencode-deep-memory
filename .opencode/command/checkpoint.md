@@ -1,15 +1,13 @@
 ---
-agent: build
-description: Consolidate persistent memory — dedup + purge stale entries + enforce size cap
+description: Inspect the plugin's checkpoint artifacts (read-only)
 ---
 
-Run the memory consolidation now:
+Inspect the deep-memory checkpoint state for this project. Read-only — do NOT modify any file, do NOT run any memory consolidation.
 
-1. Read the current MEMORY.md at `.deep-memory/MEMORY.md`.
-2. The plugin's `consolidateMemory` function will:
-   - Remove exact and near-duplicate entries (SimHash similarity ≥ 0.92)
-   - Purge stale entries whose `file:symbol:hash` binding no longer matches (use `read` to verify any entries referencing specific files)
-3. After consolidation, confirm: how many entries were kept, how many removed.
-4. If MEMORY.md exceeds 200 lines after consolidation, move overflow to `.deep-memory/MEMORY-archive.md`.
+1. Read `.deep-memory/checkpoint.md` (if present) and summarize its sections to the user: User Intent, Decisions, Constraints, Gotchas, File Changes.
+2. Report the raw dump state:
+   - `.deep-memory/checkpoint.raw.json` — size on disk (KB/MB) and, if the JSON carries a `truncation` record, state that the dump was truncated to the 20MB disk cap and how many messages were kept (keptMessages/totalMessages).
+   - `.deep-memory/checkpoints/` — list the archived dumps with their sizes. Retention keeps the newest 3 dumps total (current + archives).
+3. Remind the user how recovery works: `memory_expand(messageID)` restores a compressed message from the raw dump on disk; `read`/`grep` on a `.tool-outputs/` file reads the durable capture-time (or `stale=expand`) dump from disk. `deep_expand("<hash>")` restores only from the in-process CCR cache (30-minute TTL, LRU-evicted over 200 entries) — it does NOT read disk, and after expiry/restart it returns "expired or hash not found" even if the `.tool-outputs/` dump still exists; for durable recovery use the dump path via `read`/`grep`.
 
-Then summarize the current memory state for the user: total entries by type (decisions, constraints, gotchas, facts, notes).
+Keep the whole report under 20 lines.

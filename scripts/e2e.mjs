@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * V5.1 E2E test — all three layers through plugin hooks.
+ * 0.17 E2E test — the compression surface through plugin hooks (memory layer removed).
  * Run: node scripts/e2e.mjs [--project /tmp/dm-e2e-test]
  */
 
@@ -66,16 +66,8 @@ function toolCtx(sessionID) {
   return { sessionID: sessionID ?? "e2e-sess", messageID: "msg-1", agent: "general", directory: tmpProject, worktree: tmpProject, abort: new AbortController().signal, metadata: () => {}, ask: async () => {} };
 }
 
-/** Write a MEMORY.md with the given line count. */
-function writeMemory(lines) {
-  const dir = path.join(tmpProject, ".deep-memory");
-  fs.mkdirSync(dir, { recursive: true });
-  const content = Array.from({ length: lines }, (_, i) => `- [decision] Detailed decision entry ${i + 1} with sufficient context for validation`).join("\n");
-  fs.writeFileSync(path.join(dir, "MEMORY.md"), content, "utf8");
-}
-
 async function main() {
-  console.log("=== opencode-deep-memory V5.1 E2E test ===");
+  console.log("=== opencode-deep-memory 0.17 E2E test ===");
   console.log(`projectPath: ${tmpProject}`);
   console.log();
 
@@ -90,8 +82,8 @@ async function main() {
     });
   }
 
-  // ─── Layer 1: deterministic compression unchanged ────────────────
-  console.log("--- Layer 1: strip_thinking ---");
+  // ─── Layer 1: reasoning preserved (O15/O19 deprecated — D2 ②③) ───
+  console.log("--- Layer 1: reasoning preserved ---");
   const h1 = await loadHooks();
   const msgs = [
     { info: { role: "user" }, parts: [{ type: "text", text: "hi" }] },
@@ -102,7 +94,10 @@ async function main() {
   for (let i = 0; i < 6; i++) msgs.push({ info: { role: "user" }, parts: [{ type: "text", text: `q${i}` }] }, { info: { role: "assistant" }, parts: [{ type: "text", text: `a${i}` }] });
   const out1 = { messages: JSON.parse(JSON.stringify(msgs)) };
   await h1["experimental.chat.messages.transform"]({}, out1);
-  check("thinking parts stripped from compressible zone", !out1.messages.some(m => m.parts?.some?.(p => p.type === "thinking")));
+  const thinkingMsg = out1.messages.find(m => m.parts?.some?.(p => p.type === "thinking"));
+  const decisionIntact = Boolean(thinkingMsg && thinkingMsg.parts.some(p => p.type === "text" && p.text === "answer."));
+  check("thinking parts preserved in compressible zone (O15/O19 gone)", Boolean(thinkingMsg));
+  check("decision text next to thinking parts byte-identical", decisionIntact);
   console.log();
 
   // ─── Layer 2: path A (summary provided) ──────────────────────────
@@ -136,49 +131,69 @@ async function main() {
   check("applied toast fired", toasts2a.some(t => t?.body?.message?.includes("context compressed")), `toasts=${toasts2a.length}`);
   console.log();
 
-  // ─── Layer 3: consolidation spawn toast (write MEMORY.md, trigger idle) ─
-  console.log("--- Layer 3: consolidation spawn toast ---");
-  const consToasts = [];
-  const consClient = makeClient(async (t) => { consToasts.push(t); });
-  writeMemory(30);
-  const h5 = await loadHooks(consClient);
-  await h5["chat.params"](
-    { sessionID: "e2e-cons", agent: "test", model: { id: "m" }, provider: {}, message: { role: "user" } },
-    { temperature: 0, topP: 0, topK: 0, maxOutputTokens: undefined, options: {} },
+  // ─── Layer 3 (0.17): capture-time cap through tool.execute.after ─────
+  console.log("--- Layer 3: execute.after capture-time cap ---");
+  const h5 = await loadHooks();
+  const bigOutput = Array.from({ length: 60 }, (_, i) => `noise line ${i}`).join("\n");
+  const execBag = { title: "", output: bigOutput, metadata: undefined };
+  await h5["tool.execute.after"](
+    { tool: "bash", sessionID: "e2e-cap", callID: "call-cap-1", args: { command: "cat big.log" } },
+    execBag,
   );
-  await h5.event({ event: { type: "session.idle", properties: { sessionID: "e2e-cons" } } });
-  check("spawn toast for consolidation", consToasts.some(t => t?.body?.message?.includes("consolidation spawned")), JSON.stringify(consToasts));
+  check("bash output capped with deep_expand marker", execBag.output.includes("deep_expand("));
+  check("original dumped to .tool-outputs", fs.existsSync(path.join(tmpProject, ".deep-memory", ".tool-outputs")));
+  const cappedOnce = execBag.output;
+  // Replay the RAW bytes under the SAME callID so the callID one-shot guard is
+  // the only thing that can keep the bag unchanged (the marker guard never
+  // fires on raw bytes).
+  const replayBag = { title: "", output: bigOutput, metadata: undefined };
+  await h5["tool.execute.after"](
+    { tool: "bash", sessionID: "e2e-cap", callID: "call-cap-1", args: { command: "cat big.log" } },
+    replayBag,
+  );
+  check("same callID replay of raw bytes is a no-op (callID one-shot guard)", replayBag.output === bigOutput);
+  const deterministicBag = { title: "", output: bigOutput, metadata: undefined };
+  await h5["tool.execute.after"](
+    { tool: "bash", sessionID: "e2e-cap", callID: "call-cap-1b", args: { command: "cat big.log" } },
+    deterministicBag,
+  );
+  check("re-capping raw bytes under a new callID is byte-identical (deterministic)", deterministicBag.output === cappedOnce);
+  const readBag = { title: "", output: bigOutput, metadata: undefined };
+  await h5["tool.execute.after"](
+    { tool: "read", sessionID: "e2e-cap", callID: "call-cap-2", args: { path: "src/a.ts" } },
+    readBag,
+  );
+  // bigOutput is ~829 bytes, well below the 50k summarize cap; this locks the
+  // below-cap boundary only. The over-cap read cap is checked next.
+  check("read output below the 50k summarize cap stays untouched", readBag.output === bigOutput);
+  const hugeRead = "src/a.ts\n" + "r".repeat(60_000);
+  const hugeReadBag = { title: "", output: hugeRead, metadata: undefined };
+  await h5["tool.execute.after"](
+    { tool: "read", sessionID: "e2e-cap", callID: "call-cap-read-big", args: { filePath: "src/a.ts" } },
+    hugeReadBag,
+  );
+  check(
+    "read output above the 50k summarize cap IS capped at capture (deep_expand marker)",
+    hugeReadBag.output !== hugeRead && hugeReadBag.output.includes("deep_expand("),
+    `len=${hugeReadBag.output.length}`,
+  );
   console.log();
 
-  // ─── Layer 3: consolidation applied toast (second idle checks subagent) ─
-  console.log("--- Layer 3: consolidation applied toast ---");
-  await h5.event({ event: { type: "session.idle", properties: { sessionID: "e2e-cons" } } });
-  const hasApplied = consToasts.some(t => t?.body?.message?.includes("memory consolidated"));
-  const hasSpawn = consToasts.filter(t => t?.body?.message?.includes("consolidation spawned")).length;
-  check("result toast on second idle", hasApplied || hasSpawn >= 2, `total_toasts=${consToasts.length} spawn=${hasSpawn} applied=${hasApplied}`);
-  console.log();
-
-  // ─── Layer 3: consolidation mtime discard toast ─────────────────
-  console.log("--- Layer 3: consolidation mtime discard toast ---");
-  // Fresh state: write MEMORY.md, trigger idle to spawn
-  const discToasts = [];
-  const discClient = makeClient(async (t) => { discToasts.push(t); });
-  writeMemory(30);
-  const h6 = await loadHooks(discClient);
-  await h6["chat.params"](
-    { sessionID: "e2e-disc", agent: "test", model: { id: "m" }, provider: {}, message: { role: "user" } },
-    { temperature: 0, topP: 0, topK: 0, maxOutputTokens: undefined, options: {} },
-  );
-  await h6.event({ event: { type: "session.idle", properties: { sessionID: "e2e-disc" } } });
-  check("discard test: spawn toast", discToasts.some(t => t?.body?.message?.includes("consolidation spawned")), "no spawn toast before discard test");
-  // Touch MEMORY.md to advance mtime past recorded value
-  const memPath = path.join(tmpProject, ".deep-memory", "MEMORY.md");
-  const content = fs.readFileSync(memPath, "utf8");
-  await new Promise(r => setTimeout(r, 50)); // ensure mtime changes
-  fs.writeFileSync(memPath, content + "\n# touched", "utf8");
-  // Second idle: should find mtime race and discard
-  await h6.event({ event: { type: "session.idle", properties: { sessionID: "e2e-disc" } } });
-  check("discard toast on mtime race", discToasts.some(t => t?.body?.message?.includes("discarded")), JSON.stringify(discToasts));
+  // ─── Layer 3 (0.17): compacting writes checkpoint artifacts ────────
+  console.log("--- Layer 3: compacting checkpoint capture ---");
+  const h6 = await loadHooks(makeClient());
+  const compMessages = [];
+  compMessages.push({ info: { id: "m0", role: "user", sessionID: "e2e-comp" }, parts: [{ type: "text", text: "Ship the release by Friday and keep the API stable" }] });
+  for (let i = 1; i < 6; i++) compMessages.push({ info: { id: `m${i}`, role: "assistant", sessionID: "e2e-comp" }, parts: [{ type: "text", text: `working ${i}` }] });
+  const compClient = makeClient();
+  compClient.session.messages = async () => ({ data: compMessages });
+  const h6b = await loadHooks(compClient);
+  const compOut = { context: [], prompt: undefined };
+  await h6b["experimental.session.compacting"]({ sessionID: "e2e-comp" }, compOut);
+  check("checkpoint.md written by compacting", fs.existsSync(path.join(tmpProject, ".deep-memory", "checkpoint.md")));
+  check("checkpoint.raw.json written by compacting", fs.existsSync(path.join(tmpProject, ".deep-memory", "checkpoint.raw.json")));
+  check("no truncation line when under cap", !fs.readFileSync(path.join(tmpProject, ".deep-memory", "checkpoint.md"), "utf8").includes("已截断"));
+  check("compaction handoff context pushed", compOut.context.some(c => c.includes("Prior conversation archived")));
   console.log();
 
   // ─── Toast: only subagent operations ────────────────────────────

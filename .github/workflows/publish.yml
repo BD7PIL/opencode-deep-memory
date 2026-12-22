@@ -76,8 +76,12 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
+          case "$VERSION" in
+            *-*) TAG=next ;;
+            *)   TAG=latest ;;
+          esac
           for i in 1 2 3; do
-            if npm publish --provenance --access public; then exit 0; fi
+            if npm publish --provenance --access public --tag "$TAG"; then exit 0; fi
             if npm view "@bd7pil/opencode-deep-memory@$VERSION" version >/dev/null 2>&1; then
               echo "publish landed despite the client error"
               exit 0

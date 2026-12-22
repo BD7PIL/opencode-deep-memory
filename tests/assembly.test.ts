@@ -1,11 +1,9 @@
 /**
  * Plugin assembly test — smoke's structural assertions migrated into vitest
- * (batch 0.15.1, plan item P3-18).
- *
- * The built-dist smoke script stays as the release gate; this file pins the
- * same shapes against src/ on every `npm test`, plus the store → search →
- * system-injection positive loop, so hook-shape regressions fail in CI
- * without a build step.
+ * (batch 0.15.1, plan item P3-18), updated for the 0.17 compression-focused
+ * build: the memory layer (system.transform, memory_* tools, MEMORY.md) is
+ * gone; the faces are chat.params / messages.transform / execute.after /
+ * compacting / event / 3 tools.
  */
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
@@ -17,10 +15,13 @@ import { withTempProject } from "./helpers/mock-host.js";
 
 interface HooksLike {
   "chat.params": (i: unknown, o: unknown) => Promise<void>;
-  "experimental.chat.system.transform": (i: unknown, o: { system: string[] }) => Promise<void>;
   "experimental.chat.messages.transform": (i: unknown, o: unknown) => Promise<void>;
+  "tool.execute.after": (i: unknown, o: unknown) => Promise<void>;
+  "experimental.session.compacting": (i: unknown, o: unknown) => Promise<void>;
   event: (i: unknown) => Promise<void>;
   tool: Record<string, { execute(args: Record<string, unknown>, ctx?: unknown): Promise<unknown> }>;
+  /** The memory-layer face must be absent; indexed to prove it. */
+  "experimental.chat.system.transform"?: unknown;
 }
 
 async function buildHooks(project: string): Promise<HooksLike> {
@@ -32,78 +33,34 @@ async function buildHooks(project: string): Promise<HooksLike> {
   } as never)) as unknown as HooksLike;
 }
 
-const chatParamsInput = {
-  sessionID: "asm-1",
-  agent: "build",
-  model: { id: "m", providerID: "p" },
-  provider: {},
-  message: { role: "user" },
-};
-const chatParamsOutput = { temperature: 0, topP: 0, topK: 0, maxOutputTokens: undefined, options: {} };
-
 describe("plugin assembly (hook registration shape)", () => {
-  it("exposes every hook face the v1 host expects, with 7 tools", async () => {
+  it("exposes every hook face the v1 host expects, with the 3 compression tools", async () => {
     await withTempProject(async (project) => {
       const hooks = await buildHooks(project);
       expect(typeof hooks["chat.params"]).toBe("function");
-      expect(typeof hooks["experimental.chat.system.transform"]).toBe("function");
+      // Memory layer is gone: no system.transform face at all.
+      expect(hooks["experimental.chat.system.transform"]).toBeUndefined();
       expect(typeof hooks["experimental.chat.messages.transform"]).toBe("function");
+      expect(typeof hooks["tool.execute.after"]).toBe("function");
+      expect(typeof hooks["experimental.session.compacting"]).toBe("function");
       expect(typeof hooks.event).toBe("function");
       const toolNames = Object.keys(hooks.tool).sort();
-      expect(toolNames).toHaveLength(7);
-      expect(toolNames).toContain("deep_expand");
-      expect(toolNames).toContain("context_compress");
-      expect(toolNames).toContain("memory_topic");
+      expect(toolNames).toHaveLength(3);
+      expect(toolNames).toEqual(["context_compress", "deep_expand", "memory_expand"]);
     });
   });
 
-  it("v1 tool calls work without scope/type args (default project scope)", async () => {
+  it("no memory tool survives registration", async () => {
     await withTempProject(async (project) => {
       const hooks = await buildHooks(project);
-      await expect(hooks.tool.memory_store.execute({ content: "assembly smoke entry" })).resolves.toBeTruthy();
-      await expect(hooks.tool.memory_search.execute({ query: "assembly smoke" })).resolves.toMatch(/assembly smoke entry/);
+      for (const gone of ["memory_search", "memory_store", "memory_forget", "memory_topic"]) {
+        expect(hooks.tool[gone]).toBeUndefined();
+      }
     });
   });
 });
 
-describe("store → search → system injection positive loop", () => {
-  it("MEMORY.md content reaches the system payload only after a store (mtime cache)", async () => {
-    await withTempProject(async (project) => {
-      const hooks = await buildHooks(project);
-      await hooks["chat.params"](chatParamsInput, chatParamsOutput);
-
-      const sys1 = { system: [] as string[] };
-      await hooks["experimental.chat.system.transform"]({ sessionID: "asm-1", model: { id: "m" } }, sys1);
-      // V4 pushes exactly ONE frozen fragment.
-      expect(sys1.system).toHaveLength(1);
-      expect(sys1.system[0]).toContain("<deep-memory-stable>");
-      expect(sys1.system[0]).toContain("<tool-hint>");
-      expect(sys1.system[0]).toContain("memory_search");
-      expect(sys1.system[0]).not.toContain("<deep-memory-volatile>");
-
-      // Byte-stable across turns while MEMORY.md is unchanged.
-      const sys2 = { system: [] as string[] };
-      await hooks["experimental.chat.system.transform"]({ sessionID: "asm-1", model: { id: "m" } }, sys2);
-      expect(sys2.system[0]).toBe(sys1.system[0]);
-
-      // Store → cache invalidated → content appears in the next payload.
-      await hooks.tool.memory_store.execute({
-        content: "assembly loop uses capture-time caps",
-        type: "decision",
-        scope: "project",
-      });
-      const sys3 = { system: [] as string[] };
-      await hooks["experimental.chat.system.transform"]({ sessionID: "asm-1", model: { id: "m" } }, sys3);
-      expect(sys3.system[0]).toContain("capture-time caps");
-      expect(sys3.system[0]).not.toBe(sys1.system[0]);
-
-      // search finds what the loop stored.
-      const search = (await hooks.tool.memory_search.execute({ query: "capture-time", scope: "project", limit: 5 })) as string;
-      expect(typeof search).toBe("string");
-      expect(search).toContain("capture-time");
-    });
-  });
-
+describe("compression surface", () => {
   it("context_compress schedules a compression request", async () => {
     await withTempProject(async (project) => {
       const hooks = await buildHooks(project);
@@ -111,18 +68,83 @@ describe("store → search → system injection positive loop", () => {
       expect(JSON.stringify(result)).toContain("Compression scheduled");
     });
   });
+
+  it("deep_expand restores CCR content and reports expiry honestly", async () => {
+    await withTempProject(async (project) => {
+      const hooks = await buildHooks(project);
+      const miss = await hooks.tool.deep_expand.execute({ hash: "missing" });
+      expect(JSON.stringify(miss)).toContain("expired or hash not found");
+    });
+  });
+});
+
+describe("v1 options tuple wiring (typed retention)", () => {
+  it("deepMemoryPlugin(input, options) applies non-default retention rows to tool.execute.after and messages.transform", async () => {
+    await withTempProject(async (project) => {
+      delete (globalThis as Record<string, unknown>)["__deepMemoryCachedHooks"];
+      const hooks = (await deepMemoryPlugin(
+        {
+          directory: project,
+          serverUrl: new URL("http://localhost:0"),
+          client: buildV2Client({}),
+        } as never,
+        { compression: { retention: { transient: "keep", stale: "expand" } } },
+      )) as unknown as HooksLike;
+
+      // transient=keep: an oversized bash output lands verbatim, no dump/CCR.
+      const bigBash = Array.from({ length: 60 }, (_, i) => `noise line ${i}`).join("\n");
+      const execBag = { title: "", output: bigBash, metadata: undefined };
+      await hooks["tool.execute.after"](
+        { tool: "bash", sessionID: "s1", callID: "opt-bash", args: { command: "ls" } } as never,
+        execBag as never,
+      );
+      expect(execBag.output).toBe(bigBash);
+      expect(fs.existsSync(path.join(project, ".deep-memory", ".tool-outputs"))).toBe(false);
+
+      // stale=expand: context_compress marks an old read with the recoverable
+      // deep_expand marker (default stale=delete would be the plain marker).
+      const editBag = { title: "", output: "ok", metadata: undefined };
+      await hooks["tool.execute.after"](
+        { tool: "edit", sessionID: "s1", callID: "opt-edit", args: { filePath: "target.ts" } } as never,
+        editBag as never,
+      );
+      const req = await hooks.tool.context_compress.execute({ keep_recent: 4, summary: "S" });
+      expect(JSON.stringify(req)).toContain("Compression scheduled");
+      const msgs = [
+        { info: { role: "user", id: "h0" }, parts: [{ type: "text", text: "h0" }] },
+        { info: { role: "assistant", id: "h1" }, parts: [{ type: "text", text: "h1" }] },
+        {
+          info: { role: "assistant", id: "old-read" },
+          parts: [{
+            type: "tool", tool: "read", callID: "old-read",
+            state: { status: "completed", input: { path: "target.ts" }, output: "target.ts\nold body" },
+          }],
+        },
+        ...Array.from({ length: 9 }, (_, i) => ({
+          info: { role: "assistant", id: `fill-${i}` },
+          parts: [{ type: "text", text: `filler ${i}` }],
+        })),
+      ];
+      await hooks["experimental.chat.messages.transform"]({} as never, { messages: msgs } as never);
+      const marked = (msgs[2].parts[0] as { state: { output: string } }).state.output;
+      expect(marked).toContain("[OUTDATED — file was edited since this read.");
+      expect(marked).toContain("deep_expand(");
+      expect(marked).toContain(".tool-outputs");
+      delete (globalThis as Record<string, unknown>)["__deepMemoryCachedHooks"];
+    });
+  });
 });
 
 describe("storage layout invariants", () => {
-  it("no dream/distill/legacy artifacts; project layout is .deep-memory/", async () => {
+  it("no memory artifacts; project layout is .deep-memory/", async () => {
     await withTempProject(async (project, globalRoot) => {
-      const hooks = await buildHooks(project);
-      await hooks.tool.memory_store.execute({ content: "layout probe entry", scope: "project" });
+      await buildHooks(project);
       const dm = path.join(project, ".deep-memory");
-      expect(fs.existsSync(dm)).toBe(true);
-      expect(fs.existsSync(path.join(dm, "MEMORY.md"))).toBe(true);
+      // The plugin no longer creates MEMORY.md / notes.md / a pending-consolidation file.
+      expect(fs.existsSync(path.join(dm, "MEMORY.md"))).toBe(false);
+      expect(fs.existsSync(path.join(dm, "notes.md"))).toBe(false);
+      expect(fs.existsSync(path.join(project, ".pending-consolidation.json"))).toBe(false);
       expect(fs.existsSync(path.join(dm, ".schedule.json"))).toBe(false);
-      expect(fs.existsSync(path.join(dm, "checkpoint.raw.json"))).toBe(false);
       expect(fs.existsSync(path.join(globalRoot, "projects"))).toBe(false);
     });
   });

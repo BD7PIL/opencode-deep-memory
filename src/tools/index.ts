@@ -1,41 +1,40 @@
-import type { SearchService } from "../search/service.js";
 import type { PluginState } from "../hooks/shared-state.js";
 import { tool } from "../shared/tool.js";
-import { createMemorySearchTool } from "./memory-search.js";
-import { createMemoryStoreTool } from "./memory-store.js";
-import { createMemoryForgetTool } from "./memory-forget.js";
-import { createMemoryExpandTool } from "./memory-expand.js";
 import { createContextCompressTool } from "./context-compress.js";
-import { createMemoryTopicTool } from "./memory-topic.js";
+import { createMemoryExpandTool } from "./memory-expand.js";
 import { ccrRetrieve } from "../compress/ccr.js";
-import type { ConsolidationConfig } from "../shared/consolidation-config.js";
+import { COMPRESSION_DEFAULTS, type CompressionConfig } from "../shared/compression-config.js";
 
-export function createMemoryTools(
-  service: SearchService,
+/**
+ * 0.17 stripped the memory layer: the BM25 memory tools (memory_search /
+ * memory_store / memory_forget / memory_topic) and their SearchService are
+ * gone. What remains is the recoverable-compression surface:
+ *   - context_compress — agent-initiated compression, optional subagent summary
+ *   - deep_expand      — CCR restore of capture-time-capped tool output
+ *   - memory_expand    — restore of a compressed message from checkpoint.raw.json
+ *     (the reader half of the checkpoint 落盘 recovery surface; kept despite the
+ *     legacy memory_* name)
+ */
+export function createCompressionTools(
   state: PluginState,
-  opts?: { projectPath?: string; client?: unknown; consolidation?: ConsolidationConfig },
+  opts?: { projectPath?: string; client?: unknown; compression?: Partial<CompressionConfig> },
 ) {
-  const search = createMemorySearchTool(service);
-  const store = createMemoryStoreTool(service, state);
-  const forget = createMemoryForgetTool(service);
-  const expand = opts?.projectPath
-    ? createMemoryExpandTool({ projectPath: opts.projectPath })
-    : createMemoryExpandTool({ projectPath: "" });
+  const compression: CompressionConfig = {
+    ...COMPRESSION_DEFAULTS,
+    ...opts?.compression,
+    retention: { ...COMPRESSION_DEFAULTS.retention, ...opts?.compression?.retention },
+  };
   const compress = createContextCompressTool(
     state,
     opts?.client,
     opts?.projectPath ?? "",
-    opts?.consolidation ?? { enabled: true, agent: "general", maxFailures: 3, pendingTimeoutMs: 15 * 60_000 },
+    compression,
   );
-  const topic = createMemoryTopicTool(opts?.projectPath ?? "");
+  const expand = createMemoryExpandTool({ projectPath: opts?.projectPath ?? "" });
 
   return {
-    memory_search: search,
-    memory_store: store,
-    memory_forget: forget,
-    memory_expand: expand,
-    memory_topic: topic,
     context_compress: compress,
+    memory_expand: expand,
   };
 }
 
@@ -53,7 +52,5 @@ export function createDeepExpandTool(state: PluginState) {
   });
 }
 
-export { createMemorySearchTool } from "./memory-search.js";
-export { createMemoryStoreTool } from "./memory-store.js";
-export { createMemoryForgetTool } from "./memory-forget.js";
 export { createMemoryExpandTool } from "./memory-expand.js";
+export { createContextCompressTool } from "./context-compress.js";

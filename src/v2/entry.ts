@@ -25,26 +25,30 @@
  *     gone. It existed only to work around mutations being lost across an
  *     await; it also overwrote message content wholesale from the previous
  *     turn's snapshot, and paid a cache-invalidating write every turn.
- *  2. The byte-stable memory payload rides a single appended SYSTEM part rather
- *     than the tail of the last user message. v2's `applyCachePolicy` places a
- *     breakpoint at the last distinct system part, so a byte-stable block there
- *     joins the cached prefix permanently instead of paying a boundary miss per
- *     turn. Volatile content (the nudge) still lands at the tail.
- *  3. All seven tools are registered via `tool.transform` with the namespace
- *     split that reproduces their v1 names (0.15.x registered none: it called
- *     the v1 `tool` map as if it were a function).
- *  4. `ctx.tool.hook("execute.after")` replaces the invalid `hook("*")`.
+ *  2. The byte-stable memory payload (MEMORY.md + TOOL_HINT system injection)
+ *     is GONE with the memory layer — the adapter no longer touches
+ *     `event.system` in the context hook; the v1 system.transform hook no
+ *     longer exists.
+ *  3. The three retained tools (context_compress / memory_expand /
+ *     deep_expand) are registered via `tool.transform` with the namespace
+ *     split that reproduces their v1 names.
+ *  4. `ctx.tool.hook("execute.after")` replaces the invalid `hook("*")`. It is
+ *     the A-plan capture point: the v1 handler caps transient tool output and
+ *     the adapter writes the capped bytes back onto `event.result` (content
+ *     face first — the engine's normalizeContent ignores `output` when a
+ *     content array is present, runtime.ts:388-394), so the provider never
+ *     sees the original bytes and the cache prefix is structurally preserved.
  *  5. `ctx.event.subscribe` is consumed as an AsyncIterable, and v2 event names
  *     are normalized back to the v1 vocabulary (see event-map.ts).
  *  6. `chat.params` is bridged onto `context`, which is the only v2 payload
  *     carrying agent/model; this restores `state.bestModel()` for the
- *     consolidation sub-session.
+ *     compression summarization sub-session.
  *
- * The entire v1 implementation (src/index.ts) stays untouched: this adapter
- * builds the v1 hooks via `deepMemoryPlugin()` and re-registers each hook onto
- * the v2 faces. The export is dual-form — v1 hosts call the default function,
- * v2 hosts read `.setup` — which the official migration guide supports for
- * hosts at 1.18.29 and above.
+ * The v1 implementation (src/index.ts) is re-used as-is: this adapter builds
+ * the v1 hooks via `deepMemoryPlugin()` and re-registers each hook onto the v2
+ * faces. The export is dual-form — v1 hosts call the default function, v2
+ * hosts read `.setup` — which the official migration guide supports for hosts
+ * at 1.18.29 and above.
  */
 import { deepMemoryPlugin } from "../index.js";
 import { appendDebugLine } from "./debug-channel.js";
@@ -56,7 +60,6 @@ import type {
   V2Ctx,
   V2Event,
   V2Message,
-  V2PromptEvent,
   V2Registration,
   V2ToolAfterEvent,
 } from "./v2-types.js";
@@ -124,22 +127,75 @@ function fromV1Messages(
   });
 }
 
-/** Text of a completed v2 tool result, for the v1 `output.output` field. */
+/**
+ * Text of a completed v2 tool result, for the v1 `output.output` field.
+ *
+ * Mirrors the engine's `normalizeContent` precedence: the content array wins
+ * when present and yields non-empty text; the string `output` is the fallback.
+ * Reading the string face first while write-back replaced content[0].text
+ * from it could drop text parts the read side never saw.
+ */
 function toolResultText(event: V2ToolAfterEvent): string {
   if (event.status !== "completed") return "";
   const result = event.result as { output?: unknown; content?: unknown } | undefined;
   if (!result || typeof result !== "object") return "";
-  if (typeof result.output === "string") return result.output;
   if (Array.isArray(result.content)) {
-    return result.content
+    const joined = result.content
       .map((part) =>
         part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
           ? (part as { text: string }).text
           : "",
       )
       .join("\n");
+    if (joined) return joined;
   }
+  if (typeof result.output === "string") return result.output;
   return "";
+}
+
+/**
+ * Write the v1 handler's mutated output back into the v2 event result.
+ *
+ * The engine normalizes `result.content` FIRST and only falls back to
+ * `result.output` when content is missing/empty (opencode
+ * packages/core/src/tool/runtime.ts:388-394 `normalizeContent`), so mutating
+ * the string face alone would be silently dropped for array-content results.
+ * Write-back rules:
+ *   - `result.output` string → assign directly (its face is authoritative
+ *     when content is absent);
+ *   - `result.content` array → the mutated text replaces the FIRST text part
+ *     and any further text parts are dropped (the read side prefers content
+ *     and joined the text parts with "\n", so the replacement preserves the
+ *     joined-text invariant — nothing unread is dropped); non-text parts
+ *     (images, ...) are untouched.
+ */
+function writeBackToolResult(event: V2ToolAfterEvent, output: string): void {
+  if (event.status !== "completed") return;
+  const result = event.result as { output?: unknown; content?: unknown } | undefined;
+  if (!result || typeof result !== "object") return;
+
+  if (typeof result.output === "string") {
+    result.output = output;
+  }
+  if (Array.isArray(result.content)) {
+    let first = true;
+    const kept: unknown[] = [];
+    for (const part of result.content) {
+      const isText =
+        part && typeof part === "object" && (part as { type?: unknown }).type === "text";
+      if (!isText) {
+        kept.push(part);
+        continue;
+      }
+      if (first) {
+        (part as { text?: unknown }).text = output;
+        kept.push(part);
+        first = false;
+      }
+      // further text parts: dropped (their bytes were folded into `output`)
+    }
+    result.content = kept;
+  }
 }
 
 /** Auth headers for the loopback HTTP fallback (v2 serve uses engine Basic auth). */
@@ -178,10 +234,8 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
     }
   };
 
-  const systemTransform = hooks["experimental.chat.system.transform"];
   const messagesTransform = hooks["experimental.chat.messages.transform"];
   const chatParams = hooks["chat.params"];
-  const chatMessage = hooks["chat.message"];
   const compacting = hooks["experimental.session.compacting"];
   const eventHook = hooks["event"];
   const toolDefinitions = hooks["tool"] as Record<string, V1ToolDefinition> | undefined;
@@ -198,7 +252,7 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
       const sessionID = event.sessionID;
       try {
         // agent/model only exist on this payload in v2 — restore the v1
-        // chat.params record so bestModel() can select the consolidation model.
+        // chat.params record so bestModel() can select the compression model.
         if (chatParams && sessionID && typeof event.agent === "string") {
           try {
             await chatParams(
@@ -212,26 +266,6 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
           } catch (e) {
             note("chat.params bridge failed: " + errmsg(e));
           }
-        }
-
-        if (systemTransform && Array.isArray(event.system)) {
-          const systemStrings = event.system.map((part) =>
-            typeof part === "string" ? part : (part?.text ?? ""),
-          );
-          const baseLength = systemStrings.length;
-          await systemTransform({ sessionID, agent: event.agent } as never, {
-            system: systemStrings,
-          } as never);
-          // Everything the v1 handler appended becomes one extra system part.
-          // The payload is byte-stable while MEMORY.md is unchanged (mtime
-          // cache), so it joins the cached prefix; no explicit cache hint is
-          // set because auto-policy already breaks at the last system part.
-          for (const appended of systemStrings.slice(baseLength)) {
-            if (typeof appended === "string" && appended.length > 0) {
-              event.system.push({ type: "text", text: appended });
-            }
-          }
-          note(`context: system ${baseLength} -> ${event.system.length} parts`);
         }
 
         if (messagesTransform && Array.isArray(event.messages)) {
@@ -249,32 +283,6 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
       note("context hook registered");
     } catch (e) {
       note("context register failed: " + errmsg(e));
-    }
-
-    // ── "prompt": carries the user's text; v2 has no equivalent of v1
-    // `chat.message`, so this is where the once-per-session auto-search
-    // whisper gets its query.
-    if (chatMessage) {
-      try {
-        track(
-          await sessionFaces.hook("prompt", (event: V2PromptEvent) => {
-            const text = event?.prompt?.text;
-            const sessionID = event?.sessionID;
-            if (typeof text !== "string" || text.length === 0 || typeof sessionID !== "string") return;
-            try {
-              void chatMessage({ sessionID } as never, {
-                message: undefined,
-                parts: [{ type: "text", text }],
-              } as never);
-            } catch (e) {
-              note("chat.message bridge failed: " + errmsg(e));
-            }
-          }),
-        );
-        note("prompt hook registered (last-user-text)");
-      } catch (e) {
-        note("prompt register failed: " + errmsg(e));
-      }
     }
 
     // ── "compaction": v2 hands over the full message list and the agent, so
@@ -328,11 +336,25 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
   }
 
   // ── tool hooks: v2 names them execute.before/execute.after ───────────────────
+  // This is the A-plan capture point on v2 hosts: the v1 handler caps the
+  // output IN PLACE, and writeBackToolResult puts the capped bytes back on the
+  // event result before the engine normalizes and persists them — the provider
+  // never sees the original bytes (opencode tool.ts:278-305).
   if (toolAfter && toolFaces?.hook) {
     try {
       track(
         await toolFaces.hook("execute.after", async (event: V2ToolAfterEvent) => {
           try {
+            // Only completed results carry capturable bytes. Error-status
+            // events keep their payload untouched and must not reach the v1
+            // handler at all (otherwise a failed edit/apply_patch's args could
+            // enter edit tracking / the read tracker).
+            if (!event || event.status !== "completed") return;
+            const v1output: { title: string; output: string; metadata?: unknown } = {
+              title: "",
+              output: toolResultText(event),
+              metadata: undefined,
+            };
             await (toolAfter as unknown as (i: unknown, o: unknown) => Promise<void>)(
               {
                 tool: event?.tool,
@@ -341,8 +363,11 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
                 // v1 reads input.args.{path,filePath}; v2 carries the args as `input`.
                 args: event?.input,
               },
-              { title: "", output: toolResultText(event), metadata: undefined },
+              v1output,
             );
+            if (event && v1output.output !== toolResultText(event)) {
+              writeBackToolResult(event, v1output.output);
+            }
           } catch (e) {
             note("execute.after bridge failed: " + errmsg(e));
           }

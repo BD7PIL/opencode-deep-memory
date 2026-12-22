@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * CLI smoke test for opencode-deep-memory V4.
+ * CLI smoke test for opencode-deep-memory 0.17 (compression-focused).
  *
- * Verifies V4 architecture: frozen TOOL_HINT + mtime-cached MEMORY.md,
- * no dream/distill, no schedule files, capture-time caps work.
+ * Verifies the stripped-down surface: no memory layer (no system.transform,
+ * no memory_* tools, no MEMORY.md), the compression tools, capture-time caps
+ * through tool.execute.after, and no consolidation artifacts.
  */
 
 import fs from "node:fs";
@@ -39,7 +40,7 @@ function check(label, cond, details = "") {
 }
 
 async function main() {
-  console.log("=== opencode-deep-memory V4 smoke test ===");
+  console.log("=== opencode-deep-memory 0.17 smoke test ===");
   console.log(`projectPath: ${tmpProject}`);
   console.log();
 
@@ -60,78 +61,82 @@ async function main() {
   const hooks = await pluginFn(input);
   check("Plugin factory returns Hooks object", typeof hooks === "object" && hooks !== null);
   check("chat.params registered", typeof hooks["chat.params"] === "function");
-  check("system.transform registered", typeof hooks["experimental.chat.system.transform"] === "function");
+  check("tool.execute.after registered", typeof hooks["tool.execute.after"] === "function");
+  check("compacting registered", typeof hooks["experimental.session.compacting"] === "function");
   check("messages.transform registered", typeof hooks["experimental.chat.messages.transform"] === "function");
-  check("tool has 7 tools (incl context_compress + memory_topic)", hooks.tool && Object.keys(hooks.tool).length === 7);
+  // The memory layer is gone: the face must not exist at all.
+  check("system.transform NOT registered (memory layer removed)", hooks["experimental.chat.system.transform"] === undefined);
+  const toolNames = Object.keys(hooks.tool ?? {}).sort();
+  check("tool has exactly 3 compression tools", toolNames.length === 3 && toolNames.join(",") === "context_compress,deep_expand,memory_expand", `got ${toolNames.join(",")}`);
+  check("no memory_* tool registered", toolNames.every((n) => !n.startsWith("memory_search") && !n.startsWith("memory_store") && !n.startsWith("memory_forget") && !n.startsWith("memory_topic")));
 
   console.log();
-  console.log("--- V4: system.transform (single frozen payload) ---");
-  await hooks["chat.params"](
-    { sessionID: "smoke-1", agent: "sisyphus", model: { id: "m" }, provider: {}, message: { role: "user" } },
-    { temperature: 0, topP: 0, topK: 0, maxOutputTokens: undefined, options: {} },
+  console.log("--- execute.after: capture-time transient cap ---");
+  const bigOutput = Array.from({ length: 60 }, (_, i) => `noise line ${i}`).join("\n");
+  const execBag = { title: "", output: bigOutput, metadata: undefined };
+  await hooks["tool.execute.after"](
+    { tool: "bash", sessionID: "smoke-1", callID: "smoke-call-1", args: { command: "ls" } },
+    execBag,
   );
-  const sysOutput = { system: [] };
-  await hooks["experimental.chat.system.transform"](
-    { sessionID: "smoke-1", model: { id: "m" } },
-    sysOutput,
+  check("transient bash output capped at capture time", execBag.output.includes("deep_expand("), execBag.output.slice(0, 120));
+  check("full original dumped to .tool-outputs", fs.existsSync(path.join(tmpProject, ".deep-memory", ".tool-outputs")) && fs.readdirSync(path.join(tmpProject, ".deep-memory", ".tool-outputs")).length === 1);
+  const cappedOnce = execBag.output;
+  // Replay the RAW bytes under the SAME callID: isAlreadyCapped cannot catch
+  // this (the bytes are uncapped), so only the callID one-shot guard can keep
+  // it untouched. Replaying the already-capped bag would return at the marker
+  // guard and test nothing about the callID guard.
+  const replayBag = { title: "", output: bigOutput, metadata: undefined };
+  await hooks["tool.execute.after"](
+    { tool: "bash", sessionID: "smoke-1", callID: "smoke-call-1", args: { command: "ls" } },
+    replayBag,
   );
-  check("V4 pushes exactly 1 system fragment", sysOutput.system.length === 1, `got ${sysOutput.system.length}`);
-  if (sysOutput.system.length >= 1) {
-    check("contains <deep-memory-stable>", sysOutput.system[0].includes("<deep-memory-stable>"));
-    check("contains <tool-hint>", sysOutput.system[0].includes("<tool-hint>"));
-    check("contains memory_search", sysOutput.system[0].includes("memory_search"));
-    check("does NOT contain <deep-memory-volatile>", !sysOutput.system[0].includes("<deep-memory-volatile>"));
-  }
-
-  console.log();
-  console.log("--- V4: byte-stability across turns (no MEMORY.md change) ---");
-  const sysOutput2 = { system: [] };
-  await hooks["experimental.chat.system.transform"](
-    { sessionID: "smoke-1", model: { id: "m" } },
-    sysOutput2,
+  check("same callID replay of raw bytes is a no-op (callID one-shot guard)", replayBag.output === bigOutput, replayBag.output.slice(0, 120));
+  // Determinism: raw bytes under a NEW callID cap to the same bytes.
+  const deterministicBag = { title: "", output: bigOutput, metadata: undefined };
+  await hooks["tool.execute.after"](
+    { tool: "bash", sessionID: "smoke-1", callID: "smoke-call-1b", args: { command: "ls" } },
+    deterministicBag,
   );
-  check("second call byte-identical to first", sysOutput2.system[0] === sysOutput.system[0]);
+  check("re-capping raw bytes under a new callID is byte-identical (deterministic)", deterministicBag.output === cappedOnce);
 
   console.log();
-  console.log("--- V4: memory_store + MEMORY.md appears in next system.transform ---");
-  await hooks.tool.memory_store.execute({
-    content: "V4 uses capture-time caps not post-hoc compression",
-    type: "decision",
-    scope: "project",
-  });
-  const sysOutput3 = { system: [] };
-  await hooks["experimental.chat.system.transform"](
-    { sessionID: "smoke-1", model: { id: "m" } },
-    sysOutput3,
+  console.log("--- execute.after: summarize class cap boundary ---");
+  const readBag = { title: "", output: bigOutput, metadata: undefined };
+  await hooks["tool.execute.after"](
+    { tool: "read", sessionID: "smoke-1", callID: "smoke-call-2", args: { path: "src/x.ts" } },
+    readBag,
   );
-  check("MEMORY.md content in system prompt after store", sysOutput3.system[0].includes("capture-time caps"));
-  check("cache invalidated (mtime changed)", sysOutput3.system[0] !== sysOutput.system[0]);
+  // bigOutput is ~829 bytes — well below DEFAULT_CAPS.read (50,000 code points).
+  // Summarize outputs ARE capped once over that cap (see the next check).
+  check("read below the 50k summarize cap stays untouched", readBag.output === bigOutput);
+  const hugeRead = "src/x.ts\n" + "r".repeat(60_000);
+  const hugeReadBag = { title: "", output: hugeRead, metadata: undefined };
+  await hooks["tool.execute.after"](
+    { tool: "read", sessionID: "smoke-1", callID: "smoke-call-read-big", args: { filePath: "src/x.ts" } },
+    hugeReadBag,
+  );
+  check(
+    "read above the 50k summarize cap IS capped at capture (deep_expand marker)",
+    hugeReadBag.output !== hugeRead && hugeReadBag.output.includes("deep_expand("),
+    `len=${hugeReadBag.output.length}`,
+  );
 
   console.log();
-  console.log("--- V4: memory_search finds stored entry ---");
-  const searchResult = await hooks.tool.memory_search.execute({
-    query: "capture-time",
-    scope: "project",
-    limit: 5,
-  });
-  check("memory_search returns string", typeof searchResult === "string");
-  check("memory_search finds entry", searchResult.includes("capture-time"));
-
-  console.log();
-  console.log("--- V4: no dream/distill artifacts created ---");
-  check("NO .schedule.json exists", !fs.existsSync(path.join(tmpProject, ".deep-memory", ".schedule.json")));
-  check("NO checkpoint.raw.json exists", !fs.existsSync(path.join(tmpProject, ".deep-memory", "checkpoint.raw.json")));
-  check("NO notes.md created by keyword hook (V4 may still have it if chat.message ran, but it's not required)", true);
-
-  console.log();
-  console.log("--- V4: context_compress tool requests compression ---");
+  console.log("--- context_compress tool requests compression ---");
   const compressResult = await hooks.tool.context_compress.execute({ keep_recent: 5, summary: "Test summary of old content" });
   check("context_compress returns confirmation", JSON.stringify(compressResult).includes("Compression scheduled"));
 
   console.log();
-  console.log("--- V4: storage layout ---");
+  console.log("--- deep_expand restores CCR content ---");
+  const expandResult = await hooks.tool.deep_expand.execute({ hash: "definitely-missing" });
+  check("deep_expand reports expiry honestly", JSON.stringify(expandResult).includes("expired or hash not found"));
+
+  console.log();
+  console.log("--- storage layout (no memory artifacts) ---");
   check("project memory dir exists", fs.existsSync(path.join(tmpProject, ".deep-memory")));
-  check("MEMORY.md exists", fs.existsSync(path.join(tmpProject, ".deep-memory", "MEMORY.md")));
+  check("NO MEMORY.md created", !fs.existsSync(path.join(tmpProject, ".deep-memory", "MEMORY.md")));
+  check("NO .pending-consolidation.json created", !fs.existsSync(path.join(tmpProject, ".pending-consolidation.json")));
+  check("NO .schedule.json exists", !fs.existsSync(path.join(tmpProject, ".deep-memory", ".schedule.json")));
   check("NO legacy projects/<hash>/ dir", !fs.existsSync(path.join(tmpGlobal, "projects")));
 
   console.log();

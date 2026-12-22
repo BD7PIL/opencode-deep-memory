@@ -6,18 +6,39 @@
  * asserts the properties the unit suite cannot reach, because a mocked host
  * cannot disagree with the adapter's assumptions:
  *
- *   1. every memory tool is visible to the MODEL (bare v1 names, not namespaced)
- *   2. `memory_store` really executes and writes MEMORY.md through the v2 registry
- *   3. the injected <deep-memory-stable> block lands as a system part and is
- *      byte-identical across turns
+ *   1. the three compression tools (context_compress / memory_expand /
+ *      deep_expand) are visible to the MODEL under their bare v1 names — and
+ *      no memory_* tool exists
+ *   2. the tools really execute through the v2 registry (a context_compress
+ *      result and a deep_expand result reach the conversation)
+ *   3. NOTHING is injected into the system prompt (the memory injection face
+ *      is gone) — the harness system prompt is the only system content
  *   4. a v2-named event (`session.compaction.started`) reaches the v1 vocabulary,
  *      proven by the compaction audit log appearing
- *   5. compaction writes both checkpoint artifacts
- *   6. steady-state prompt prefix reuse stays at or above 0.99
+ *   5. compaction writes both checkpoint artifacts (capped + rotated pipeline)
+ *   6. steady-state tool definitions are byte-stable across turns (the whole-
+ *      prefix reuse ratio is measured and LOGGED as an observation only — it is
+ *      bounded by the harness system prompt too, so it is not a gate)
  *
- * Each of 1, 3 and 4 encodes a defect that shipped silently in 0.15.x. This
- * script is the gate for them; see docs/research/v2-032-respike.md for the
- * measurements behind every threshold.
+ * 0.17 pipeline faces (H8 方案 B 批次 3 — D3 e2e extension):
+ *   7. the capture-time transient cap fires in the REAL pipeline: the stub
+ *      drives the engine's own `glob` tool over 200 sentinel files, and the
+ *      PERSISTED tool result is the capped form (head+tail window + recovery
+ *      pointer + deep_expand marker) — the omitted-middle sentinel never
+ *      reaches any provider request, and the FULL original sits in
+ *      `.deep-memory/.tool-outputs/` for recovery
+ *   8. the compacting hook is checkpoint-only: `output.prompt` stays unset
+ *      (debug note `prompt=none`), the retired structured compaction prompt
+ *      appears on no request, and the one-line checkpoint index reaches the
+ *      compaction call
+ *   9. the checkpoint disk cap rotates: after 4 compactions of the project
+ *      exactly CHECKPOINT_KEEP=3 dumps survive (current + 2 archives), each
+ *      still valid JSON
+ *   10. the frozen-infra placeholder generator is byte-idempotent AS SHIPPED —
+ *      asserted against the built `dist/index.js` exports, not the sources
+ *
+ * Checks 1/3/5 encode defects that shipped silently in earlier releases
+ * (0.15.x tool registration, the retired system injection, checkpoint capture).
  *
  * Usage: node scripts/e2e-v2-lab.mjs [--keep]
  *   E2E_V2_VERSION  opencode v2 version to install   (default 2.0.32)
@@ -27,6 +48,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  statSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -37,7 +59,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+/** Glob sentinel layout: 200 files, middle one excluded by the head/tail window. */
+const GLOB_FILES = 200;
+const GLOB_MIDDLE_INDEX = 150;
+const GLOB_MIDDLE_SENTINEL = `cap-${GLOB_MIDDLE_INDEX}-MIDDLE-SENTINEL-NOT-IN-CAPPED`;
+/** Head/tail window width — sentinels beyond this many lines from either edge of the original are omitted from the wire. */
+const TRANSIENT_WINDOW_SAFE_FROM = 10;
+/** Distinctive string of the RETIRED structured compaction prompt (removed in D2 ④). */
+const RETIRED_PROMPT_MARKER = "CONTEXT CHECKPOINT COMPACTION";
+/** The one stable index line the checkpoint-only compacting hook appends. */
+const CHECKPOINT_INDEX_LINE = "Prior conversation archived to";
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 const VERSION = process.env["E2E_V2_VERSION"] ?? "2.0.32";
@@ -97,12 +130,6 @@ function authHeader() {
 
 const requestLog = [];
 
-// Sub-session prompts: spawned by the plugin and (since 0.16.6) carrying their
-// own agent at session.create time. They are separate conversations with their
-// own prompt cache and their own agent's tool list, so the tool-signature gate
-// must hold per conversation rather than globally.
-const SUB_SESSION_MARKER = /You are a memory consolidation agent|You are performing CONTEXT COMPRESSION/;
-
 function analyze(body) {
   const tools = body.tools ?? [];
   const toolNames = tools.map((t) => t?.function?.name);
@@ -115,11 +142,15 @@ function analyze(body) {
   );
   let systemText = "";
   const rest = [];
+  const toolResultTexts = [];
   for (const message of body.messages ?? []) {
     if (message.role === "system") {
       systemText += (typeof message.content === "string" ? message.content : JSON.stringify(message.content)) + "\n";
     } else {
       rest.push(message);
+      if (message.role === "tool") {
+        toolResultTexts.push(typeof message.content === "string" ? message.content : JSON.stringify(message.content));
+      }
     }
   }
   const prefix = `${toolSignature}\n<<SYSTEM>>\n${systemText}\n<<MSGS>>\n${JSON.stringify(rest)}`;
@@ -127,28 +158,24 @@ function analyze(body) {
   let lcp = 0;
   const limit = Math.min(previous.length, prefix.length);
   while (lcp < limit && previous[lcp] === prefix[lcp]) lcp += 1;
-  // The WHOLE system prompt is not the plugin's to stabilise: the harness adds
-  // environment sections whose content legitimately moves as files appear (the
-  // plugin itself writes MEMORY.md, checkpoints, .pending-consolidation.json).
-  // The property this gate owns is the injected block's own byte-stability, so
-  // extract and hash that specifically.
-  const blockMatch = systemText.match(/<deep-memory-stable>[\s\S]*?<\/deep-memory-stable>/);
-  const injectedBlock = blockMatch ? blockMatch[0] : "";
   const record = {
     toolNames,
-    blockHash: createHash("sha256").update(injectedBlock).digest("hex").slice(0, 16),
-    blockChars: injectedBlock.length,
+    toolResultTexts,
+    // Diagnostic shapes of the non-user/assistant messages (role/content kinds),
+    // so a failed execution check says what actually arrived on the wire.
+    toolMsgShapes: (body.messages ?? [])
+      .filter((m) => m.role !== "system" && m.role !== "user" && m.role !== "assistant")
+      .map((m) => ({ role: m.role, kind: typeof m.content, sample: String(typeof m.content === "string" ? m.content : JSON.stringify(m.content)).slice(0, 160) })),
     toolSignatureHash: createHash("sha256").update(toolSignature).digest("hex").slice(0, 16),
     prefixText: prefix,
     systemHash: createHash("sha256").update(systemText).digest("hex").slice(0, 16),
     systemChars: systemText.length,
-    hasMemoryBlock: systemText.includes("<deep-memory-stable>"),
-    // The 0.15.x adapter injected into the last user message under this marker.
-    // Its reappearance would mean the injection regressed to the tail channel.
+    hasInjectedBlock: systemText.includes("<deep-memory-stable>"),
+    // The pre-0.16 adapter injected into the last user message under this
+    // marker. Its reappearance would mean a regression to the tail channel.
     legacyTailMarkers: (JSON.stringify(body).match(/<deep-memory-context>/g) ?? []).length,
     reuseRatio: prefix.length ? lcp / prefix.length : 0,
     streamed: Boolean(body.stream),
-    isSubSession: SUB_SESSION_MARKER.test(JSON.stringify(body)),
   };
   requestLog.push(record);
   return record;
@@ -178,15 +205,27 @@ function startStubLlm() {
           break;
         }
       }
-      const ranTool = messages.some((message) => message.role === "tool");
+      // The tool result for the CURRENT ask must not exist yet, or the model
+      // would re-call the tool forever (the previous tool result sits after the
+      // same user message until the turn ends).
+      let toolAnswered = false;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === "user") break;
+        if (messages[i].role === "tool") { toolAnswered = true; break; }
+      }
       analyze(body);
       const lower = lastUser.toLowerCase();
-      if (!ranTool && (lower.includes("storememory") || lower.includes("usememory"))) {
-        const wanted = lower.includes("storememory") ? "memory_store" : "memory_search";
+      if (!toolAnswered && (lower.includes("compress now") || lower.includes("expand now") || lower.includes("glob now"))) {
+        const wanted = lower.includes("compress now") ? "context_compress" : lower.includes("expand now") ? "deep_expand" : "glob";
         const name = (body.tools ?? []).map((t) => t?.function?.name).find((n) => n === wanted);
-        const args = lower.includes("storememory")
-          ? { content: "[gotcha]: e2e-v2-lab probe line -> verifies v2 injection", type: "gotcha", scope: "project" }
-          : { query: "gotcha", scope: "project", limit: 3 };
+        // glob: the engine's own search tool over 200 sentinel files with the
+        // result cap lifted — a >4KB, >20-line TRANSIENT-class output whose
+        // capture-time cap (tool.execute.after) is the face under test.
+        const args = lower.includes("compress now")
+          ? { summary: "e2e-v2-lab probe: keep the decisions and file paths", keep_recent: 4 }
+          : lower.includes("expand now")
+            ? { hash: "deadbeef00000000" }
+            : { pattern: "capfiles/**", path: projectDir, limit: 500 };
         reply = name
           ? {
               role: "assistant",
@@ -322,7 +361,7 @@ async function main() {
   const pkg = cliPackage();
   if (!pkg) {
     console.log(`\u26a0 SKIPPED: no opencode v2 CLI package known for ${process.platform}/${process.arch}.`);
-    console.log("  This gate runs on linux/darwin only; unit tests still cover the adapter contract.");
+    console.log("  This gate runs on linux/darwin/win32 with a known CLI package; unit tests still cover the adapter contract.");
     process.exit(0);
   }
 
@@ -336,58 +375,20 @@ async function main() {
   rmSync(projectDir, { recursive: true, force: true });
   rmSync(join(LAB, "home"), { recursive: true, force: true });
   // The engine appends to this log, so a stale log from a previous run makes
-  // every count-based assertion accumulate across runs (a two-run history once
-  // read as "two consolidation spawns", i.e. a cascade that never happened).
+  // every count-based assertion accumulate across runs.
   rmSync(join(LAB, "dm-debug.log"), { force: true });
   mkdirSync(projectDir, { recursive: true });
-  // Seed a MEMORY.md past the idle-consolidation threshold (>= 20 lines). The
-  // v1 handler returns silently below it, so a threshold-crossing file is what
-  // makes the idle path observable at all; an accumulated memory file is also
-  // the real-world condition the path exists for.
-  mkdirSync(join(projectDir, ".deep-memory"), { recursive: true });
-  // Seed a MEMORY.md past the idle-consolidation threshold (>= 20 lines). The v1
-  // handler returns SILENTLY below it, so a threshold-crossing file is what makes
-  // the idle path observable at all; an accumulated memory file is also the
-  // real-world condition that path exists for.
-  //
-  // The entries are deliberately substantively distinct. Near-identical seed
-  // lines are collapsed by the write-time near-duplicate check, which silently
-  // shrank MEMORY.md mid-run and moved the injected system block twice.
-  writeFileSync(
-    join(projectDir, ".deep-memory", "MEMORY.md"),
-    [
-      "# Project Memory",
-      "",
-      "## Decisions",
-      "- [decision]: summary-block placement is chosen from the measured cached-prefix length, not from intuition [2026-10-20]",
-      "- [decision]: the memory block rides an appended system part because a byte-stable payload belongs in the cacheable prefix [2026-10-20]",
-      "",
-      "## Gotchas",
-      "- [gotcha]: opencode v2 emits no session.idle, so it is mapped from session.execution.succeeded [2026-10-20]",
-      "- [gotcha]: ctx.event.subscribe returns an AsyncIterable rather than accepting a callback [2026-10-20]",
-      "- [gotcha]: a v2 tool needs options.namespace or it never reaches the agent tool list [2026-10-20]",
-      "- [gotcha]: v2 exposes no session.messages; message reads go through ctx.session.context [2026-10-20]",
-      "",
-      "## Constraints",
-      "- [constraint]: sample processor runs on a 25 kHz clock domain while the ADC samples asynchronously [2026-10-20]",
-      "- [constraint]: provider breakpoint budget is four and manual hints spend from the same budget [2026-10-20]",
-      "- [constraint]: a cache prefix matches from the start, so an early mutation costs everything after it [2026-10-20]",
-      "",
-      "## Facts",
-      "- [fact]: pyright and jdtls are registered as language servers in the shared opencode config [2026-10-20]",
-      "- [fact]: the sample service answers over the loopback interface at 127.0.0.1 [2026-10-20]",
-      "- [fact]: a provisioning CLI installs a remote editor instance over ssh and relays its egress [2026-10-20]",
-      "- [fact]: headroom is a transport-layer proxy, so it composes with a plugin-layer memory manager [2026-10-20]",
-      "- [fact]: nine of the twenty-six v2 context faces are absent from the published authoring types [2026-10-20]",
-      "- [fact]: the DEVICE-42 pattern generator needs an explicit level set before fast adjustment [2026-10-20]",
-      "- [fact]: idle consolidation fires at eight stored entries or at twenty accumulated lines [2026-10-20]",
-      "- [fact]: measured steady-state prompt prefix reuse on the lab engine is 0.996 [2026-10-20]",
-      "- [fact]: the compaction hook receives the full message list, so capture needs no client fetch [2026-10-20]",
-      "- [fact]: event names in v2 are namespaced by lifecycle rather than by the v1 notification vocabulary [2026-10-20]",
-      "- [fact]: the v2 engine loads plugins lazily, on the first access to a location service [2026-10-20]",
-      "",
-    ].join("\n"),
-  );
+
+  // Glob sentinel files for the capture-time-cap face (check 7): 200 small
+  // files whose PATHS are the payload. The middle sentinel's name sits in the
+  // omitted window of any head/tail capping; head and tail probes must survive.
+  const capDir = join(projectDir, "capfiles");
+  mkdirSync(capDir, { recursive: true });
+  for (let i = 0; i < GLOB_FILES; i++) {
+    const name =
+      i === GLOB_MIDDLE_INDEX ? `${GLOB_MIDDLE_SENTINEL}.txt` : `cap-${String(i).padStart(3, "0")}.txt`;
+    writeFileSync(join(capDir, name), `sentinel file ${i}\n`, "utf8");
+  }
 
   const binary = ensureEngine();
   const { home } = writeLabConfig(projectDir);
@@ -440,8 +441,7 @@ async function main() {
     console.log(
       `-- diagnostics: ${requestLog.length} LLM requests logged; ` +
         `adapter log ${adapterLog ? "present" : "MISSING"}; ` +
-        `dist ${existsSync(join(REPO, "dist", "index.js")) ? "present" : "MISSING"}; ` +
-        `wrapper ${existsSync(join(LAB, "plugin", "index.js")) ? "present" : "MISSING"}`,
+        `dist ${existsSync(join(REPO, "dist", "index.js")) ? "present" : "MISSING"}`,
     );
   };
 
@@ -468,7 +468,7 @@ async function main() {
     check("compaction hook registered", debugLog.includes("compaction hook registered"));
     check("execute.after registered (not the invalid \"*\")", debugLog.includes("execute.after hook registered"));
     check("event subscription started", debugLog.includes("event subscription started"));
-    check("all 7 tools registered via tool.transform", debugLog.includes("tool.transform: registered 7"), debugLog);
+    check("all 3 tools registered via tool.transform", debugLog.includes("tool.transform: registered 3"), debugLog.slice(-400));
 
     if (failures > 0) {
       // Nothing downstream can be meaningful if the plugin never came up, and
@@ -484,15 +484,6 @@ async function main() {
       process.exit(1);
     }
 
-    // The pending-consolidation file is written when the idle handler spawns a
-    // sub-session and UNLINKED when the next idle consumes the entry, so it has
-    // to be sampled between turns rather than inspected at the end.
-    const pendingCandidates = [
-      join(projectDir, ".pending-consolidation.json"),
-      join(projectDir, ".deep-memory", ".pending-consolidation.json"),
-    ];
-    let pendingSighting;
-    const memorySizes = [];
     const waitUntil = async (predicate, timeoutMs, label) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
@@ -517,56 +508,121 @@ async function main() {
       // longer than the warm local lab where fixed sleeps looked sufficient.
       await waitUntil(() => requestLog.length > before, 180_000, `an LLM request for "${text}"`);
       if (expect) await waitUntil(expect, 180_000, "the expected effect of that turn");
-      for (const candidate of pendingCandidates) {
-        if (existsSync(candidate)) pendingSighting = { path: candidate, raw: readFileSync(candidate, "utf8") };
-      }
-      memorySizes.push(sampleMemory());
     };
 
-    const memoryFile = join(projectDir, ".deep-memory", "MEMORY.md");
-    const sampleMemory = () =>
-      existsSync(memoryFile)
-        ? `${readFileSync(memoryFile, "utf8").length}B/${readFileSync(memoryFile, "utf8").split("\n").length}L`
-        : "absent";
-    const seededMemory = readFileSync(memoryFile, "utf8");
-    memorySizes.push(`start=${sampleMemory()}`);
     console.log("\n-- turns");
-    // The store turn comes FIRST so MEMORY.md settles before the spawn: a write
-    // after the spawn trips the mtime-race guard, which discards the entry before
-    // the read face is ever exercised.
-    await turn("please storememory now", () => readFileSync(memoryFile, "utf8") !== seededMemory);
-    await turn("please usememory now");
+    await turn("please compress now");
+    await turn("please expand now");
     await turn("e2e turn three");
     await turn("e2e turn four");
     await turn("e2e turn five");
+    // Drives the engine's own glob over the 200 sentinel files — the huge
+    // transient output whose capture-time cap is asserted below.
+    await turn("please glob now");
 
     console.log("\n-- tool visibility (the model's own tool list)");
     check("the stub LLM was reached at all", requestLog.length > 0, `${requestLog.length} requests logged`);
     const withTools = requestLog.filter((record) => record.toolNames.length > 0);
     check("at least one request carried a tool list", withTools.length > 0, `${withTools.length} of ${requestLog.length}`);
     const visible = new Set(withTools.flatMap((record) => record.toolNames));
-    for (const name of ["memory_search", "memory_store", "memory_forget", "memory_expand", "memory_topic", "context_compress", "deep_expand"]) {
+    for (const name of ["context_compress", "memory_expand", "deep_expand"]) {
       check(`${name} visible to the model`, visible.has(name));
+    }
+    for (const gone of ["memory_search", "memory_store", "memory_forget", "memory_topic"]) {
+      check(`${gone} NOT visible (memory layer removed)`, !visible.has(gone));
     }
 
     console.log("\n-- tool execution");
-    const memoryPath = join(projectDir, ".deep-memory", "MEMORY.md");
-    // Non-vacuous: the gate seeds MEMORY.md itself, so mere existence proves
-    // nothing. It must have CHANGED.
+    // The stub asked for a context_compress call with an inline summary; the
+    // tool's OUTPUT text must have reached the conversation as a tool message
+    // (the v2 wire carries the output, not the v1 title field).
+    const sawCompress = requestLog.some((r) => r.toolResultTexts.some((t) => t.includes("Will compress messages older than the last")));
     check(
-      "memory_store executed and wrote MEMORY.md",
-      existsSync(memoryPath) && readFileSync(memoryPath, "utf8") !== seededMemory,
-      existsSync(memoryPath) ? "file unchanged from the seed" : "file missing",
+      "context_compress executed and its result reached the conversation",
+      sawCompress,
+      `tool-message shapes seen: ${JSON.stringify(requestLog.flatMap((r) => r.toolMsgShapes)).slice(0, 800)}`,
     );
-    if (existsSync(memoryPath)) {
-      check("MEMORY.md holds the stored line", readFileSync(memoryPath, "utf8").includes("e2e-v2-lab probe line"));
+    const sawExpand = requestLog.some((r) => r.toolResultTexts.some((t) => t.toLowerCase().includes("expired or hash not found")));
+    check(
+      "deep_expand executed and its result reached the conversation",
+      sawExpand,
+      `tool texts seen: ${requestLog.flatMap((r) => r.toolResultTexts).map((t) => t.slice(0, 60)).join(" | ").slice(0, 400)}`,
+    );
+
+    console.log("\n-- capture-time transient cap (execute.after, real pipeline)");
+    // The stub drove the engine's own glob over 200 sentinel files. The A-plan
+    // contract: the provider never sees the original bytes — the FIRST wire
+    // form of the result is the capture-time cap (head/tail window + recovery
+    // pointer + deep_expand marker), and the full original sits in the dump the
+    // pointer names. Probes derive from THAT dump, so the assertions hold
+    // regardless of the engine's own result ordering.
+    const dmDir = join(projectDir, ".deep-memory");
+    const toolOutputDir = join(dmDir, ".tool-outputs");
+    const globTexts = requestLog.flatMap((r) => r.toolResultTexts);
+    const cappedGlob = globTexts.find((t) => t.includes("Full output:") && t.includes("deep_expand("));
+    check(
+      "the glob result reached the conversation in capped form (pointer + deep_expand marker)",
+      Boolean(cappedGlob),
+      `tool texts seen: ${globTexts.map((t) => t.slice(0, 60)).join(" | ").slice(0, 400)}`,
+    );
+    if (globTexts.length > 0 && !cappedGlob) {
+      // Diagnostic dump: every tool text ever sent, plus per-request message
+      // shapes, so a miss here says what the wire actually carried.
+      writeFileSync(join(LAB, "tool-texts-debug.txt"), globTexts.join("\n===MSG===\n") || "(no tool texts at all)", "utf8");
+      writeFileSync(
+        join(LAB, "request-log-debug.json"),
+        JSON.stringify(requestLog.map((r, index) => ({ index, tools: r.toolNames.length, toolMsgShapes: r.toolMsgShapes })), null, 2),
+        "utf8",
+      );
+    }
+    if (cappedGlob) {
+      check("the capped glob result keeps the head/tail window (lines omitted)", cappedGlob.includes("lines omitted"));
+      const pointerMatch = cappedGlob.match(/Full output: (.+?) — use read or grep/);
+      check("the recovery pointer names a readable dump path", Boolean(pointerMatch));
+      if (pointerMatch) {
+        const dumpPath = pointerMatch[1];
+        const dumpText = existsSync(dumpPath) ? readFileSync(dumpPath, "utf8") : "";
+        const dumpLines = dumpText.split("\n").filter((line) => line.length > 0);
+        check("capture-time dump exists for the glob original", dumpLines.length > 0, dumpPath);
+        if (dumpLines.length > 0) {
+          const headProbe = dumpLines[0];
+          const tailProbe = dumpLines[dumpLines.length - 1];
+          const middleProbe = dumpLines[Math.floor(dumpLines.length / 2)];
+          const sentinelIndex = dumpLines.findIndex((line) => line.includes(GLOB_MIDDLE_SENTINEL));
+          check(
+            `dump holds the FULL original (${dumpLines.length} entries; sentinel in dump)`,
+            dumpLines.length >= GLOB_FILES && sentinelIndex >= 0,
+            `${dumpLines.length} lines`,
+          );
+          check("capped wire form keeps the head of the window", globTexts.some((t) => t.includes(headProbe)));
+          check("capped wire form keeps the tail of the window", globTexts.some((t) => t.includes(tailProbe)));
+          check(
+            "the omitted middle of the original reached NO provider request",
+            globTexts.every((t) => !t.includes(middleProbe)),
+            middleProbe.slice(-40),
+          );
+          if (sentinelIndex >= TRANSIENT_WINDOW_SAFE_FROM && sentinelIndex < dumpLines.length - TRANSIENT_WINDOW_SAFE_FROM) {
+            check(
+              "the middle sentinel reached NO provider request (provider never saw original bytes)",
+              globTexts.every((t) => !t.includes(GLOB_MIDDLE_SENTINEL)),
+              `${sentinelIndex} tool texts carry it`,
+            );
+          }
+        }
+      }
+      const globDumps = existsSync(toolOutputDir)
+        ? readdirSync(toolOutputDir).filter((n) => n.startsWith("glob-") && n.endsWith(".txt"))
+        : [];
+      check("capture-time dump written under .deep-memory/.tool-outputs", globDumps.length >= 1, JSON.stringify(globDumps));
     }
 
-    console.log("\n-- injection channel");
-    const injected = withTools.filter((record) => record.hasMemoryBlock);
-    check("the memory block arrives as a system part", injected.length > 0, `${injected.length}/${withTools.length} requests`);
-    // Byte-stability of the block itself is asserted in the cache section below,
-    // against the injected block rather than the whole harness prompt.
+    console.log("\n-- injection channel (retired)");
+    const injected = withTools.filter((record) => record.hasInjectedBlock);
+    check(
+      "no <deep-memory-stable> block is injected anywhere (memory injection face is gone)",
+      injected.length === 0,
+      `${injected.length}/${withTools.length} requests still carry a block`,
+    );
     const legacyHits = withTools.reduce((total, record) => total + record.legacyTailMarkers, 0);
     check(
       "the retired last-user-message channel is gone",
@@ -575,67 +631,20 @@ async function main() {
     );
 
     console.log("\n-- steady-state cache prefix reuse");
-    // Only compare requests that share a tool signature: tool definitions
-    // precede every system and message block, so a differing tool set makes the
-    // prefix diverge at byte 0 and the ratio meaningless.
-    //
-    // Scoped per conversation since 0.16.6: consolidation/compression
-    // sub-sessions now run their own agent (passed at session.create, because v2
-    // prompt payloads carry no agent), so their tool list legitimately differs
-    // from the primary agent's. The property that matters is that within ONE
-    // conversation the tool definitions never move between turns.
-    const primary = withTools.filter((record) => !record.isSubSession);
-    const subSessions = withTools.filter((record) => record.isSubSession);
-    const describe = (group) => {
-      const sigs = [...new Set(group.map((record) => record.toolSignatureHash))];
-      return sigs
-        .map((sig) => {
-          const first = group.find((record) => record.toolSignatureHash === sig);
-          return `${sig}[${first.toolNames.length} tools: ${first.toolNames.slice(0, 3).join(",")}...]`;
-        })
-        .join(" ");
-    };
-    const primarySignatures = [...new Set(primary.map((record) => record.toolSignatureHash))];
-    check("tool definitions are byte-stable within the primary conversation", primarySignatures.length === 1, describe(primary));
-    check(
-      "sub-sessions (own agent) keep a byte-stable tool list of their own",
-      subSessions.length === 0 || new Set(subSessions.map((record) => record.toolSignatureHash)).size === 1,
-      `${subSessions.length} sub-session requests; ${describe(subSessions) || "none"}`,
-    );
-    const comparable = primary.filter((record) => record.toolSignatureHash === primarySignatures[0]);
-
-    // Assert on the block the plugin owns.
-    const withBlock = comparable.filter((record) => record.blockChars > 0);
-    check(
-      "the injected block is present in every primary request",
-      comparable.length > 0 && withBlock.length === comparable.length,
-      `${withBlock.length}/${comparable.length}`,
-    );
-    const blockHashes = [...new Set(withBlock.map((record) => record.blockHash))];
-    check(
-      "the injected block is byte-stable while MEMORY.md is unchanged",
-      blockHashes.length <= 2,
-      `${blockHashes.length} distinct blocks (one per MEMORY.md revision expected)`,
-    );
-    const changedBlock = withBlock.slice(1).filter((record, index) => record.blockHash !== withBlock[index].blockHash);
-    check(
-      "a MEMORY.md write costs exactly one block change",
-      changedBlock.length <= 1,
-      `${changedBlock.length} requests changed the injected block`,
-    );
+    // Tool definitions precede every system and message block, so a differing
+    // tool set makes the prefix diverge at byte 0 and the ratio meaningless.
+    const signatures = [...new Set(withTools.map((record) => record.toolSignatureHash))];
+    check("tool definitions are byte-stable across the whole conversation", signatures.length === 1, `${signatures.length} distinct tool signatures`);
+    const comparable = withTools.filter((record) => record.toolSignatureHash === signatures[0]);
 
     // Report whole-prefix reuse as an observation. It is bounded by the harness's
-    // own system prompt as well as by our block, so it is NOT asserted tightly.
-    const steady = withBlock.slice(1).filter((record, index) => record.blockHash === withBlock[index].blockHash);
+    // own system prompt as well as by plugin behavior, so it is NOT asserted tightly.
+    const steady = comparable.slice(1);
     const worst = steady.length ? Math.min(...steady.map((record) => record.reuseRatio)) : 0;
     console.log(`      whole-prefix reuse min in steady state: ${worst.toFixed(3)} over ${steady.length} requests (harness system prompt also moves it)`);
     comparable.forEach((record, index) => {
-      console.log(
-        `      req${index}: reuse=${record.reuseRatio.toFixed(3)} systemChars=${record.systemChars} ` +
-          `blockChars=${record.blockChars} blockChanged=${index > 0 && record.blockHash !== comparable[index - 1].blockHash}`,
-      );
+      console.log(`      req${index}: reuse=${record.reuseRatio.toFixed(3)} systemChars=${record.systemChars}`);
     });
-    console.log(`      MEMORY.md after each turn: ${memorySizes.join(" -> ")}`);
 
     console.log("\n-- v2 event name mapping");
     const compact = await api(`/api/session/${sessionID}/compact`, { method: "POST", body: "{}" });
@@ -648,86 +657,140 @@ async function main() {
       existsSync(auditLog) ? "log present but missing sessionID" : "no audit log",
     );
 
-    console.log("\n-- compaction artifacts");
-    check("checkpoint.md written", existsSync(join(projectDir, ".deep-memory", "checkpoint.md")));
-    check("checkpoint.raw.json written", existsSync(join(projectDir, ".deep-memory", "checkpoint.raw.json")));
-
-    // ── the idle path: session.execution.succeeded -> session.idle ────────────
-    // 0.15.x dropped this entirely (v2 emits no session.idle), and the v1
-    // handler returns SILENTLY below the consolidation threshold, so asserting
-    // "no error" would prove nothing. The MEMORY.md seeded above crosses the
-    // threshold, which makes the handler's work observable end to end.
-    console.log("\n-- idle path (session.execution.succeeded -> session.idle)");
-    const idleLog = existsSync(join(LAB, "dm-debug.log")) ? readFileSync(join(LAB, "dm-debug.log"), "utf8") : "";
-    const spawnCount = idleLog.split("idle consolidation: spawned").length - 1;
-    check("the idle handler ran past the threshold and spawned consolidation", spawnCount >= 1, `spawns=${spawnCount}`);
-    // The cascade risk is specific: the spawned sub-session emits its own idle,
-    // and if that were treated as a normal session the plugin would spawn a
-    // grandchild, then a great-grandchild, one per generation. What must hold is
-    // that the guard fires — NOT that spawns is one, because the next legitimate
-    // spawn is gated by the 60s cooldown rather than by the run length.
-    const skippedSubSessionIdles = idleLog.split("skipping plugin-spawned sub-session").length - 1;
-    check(
-      "the spawned sub-session's own idle is skipped (no cascade)",
-      skippedSubSessionIdles >= 1,
-      `skips=${skippedSubSessionIdles} spawns=${spawnCount}`,
-    );
-    check(
-      "re-spawns are cooldown-bounded, not per-turn",
-      idleLog.includes("idle consolidation: cooldown active, skipping"),
-      "no cooldown message logged",
-    );
-    // The apply branch reads the sub-session's last assistant message through the
-    // v2 client adapter (ctx.session.context), so either outcome proves that read
-    // face returned something parseable on a real engine.
-    const readFaceReached = idleLog.includes("idle consolidation: applied") || idleLog.includes("idle consolidation: rejected");
-    check(
-      "the v2 read face answered (ctx.session.context fed the apply branch)",
-      readFaceReached,
-      idleLog.includes("idle consolidation: discarded (mtime race)")
-        ? "the entry was discarded on an mtime race before the read"
-        : "neither 'applied' nor 'rejected' logged",
-    );
-    check(
-      "a later idle consumed the pending entry",
-      readFaceReached || idleLog.includes("idle consolidation: discarded (mtime race)") || idleLog.includes("idle consolidation: failed to apply"),
-      "no terminal outcome for the pending entry",
-    );
-    // state.bestModel() is only non-undefined thanks to the chat.params bridge.
-    check("chat.params bridge recorded agent/model", idleLog.includes("chat.params: recorded agent+model"));
-
-    check(
-      "pending-consolidation file observed between turns",
-      Boolean(pendingSighting),
-      `sampled ${pendingCandidates.join(" and ")} after every turn`,
-    );
-    let spawnedSubSessionID;
-    if (pendingSighting) {
-      const pending = JSON.parse(pendingSighting.raw);
-      const entries = Array.isArray(pending.entries) ? pending.entries : [pending];
-      spawnedSubSessionID = entries[0]?.subSessionID;
-      check(
-        "pending entry names the spawned sub-session",
-        typeof spawnedSubSessionID === "string" && spawnedSubSessionID.startsWith("ses_"),
-        JSON.stringify(entries[0]),
-      );
-      check("pending file lives at the project root", pendingSighting.path.endsWith(".pending-consolidation.json"));
+    console.log("\n-- compaction artifacts (capped + rotated pipeline)");
+    check("checkpoint.md written", existsSync(join(dmDir, "checkpoint.md")));
+    check("checkpoint.raw.json written", existsSync(join(dmDir, "checkpoint.raw.json")));
+    if (existsSync(join(dmDir, "checkpoint.raw.json"))) {
+      const raw = JSON.parse(readFileSync(join(dmDir, "checkpoint.raw.json"), "utf8"));
+      check("raw dump is valid JSON with sessionID", typeof raw.sessionID === "string");
+      const rawSize = statSync(join(dmDir, "checkpoint.raw.json")).size;
+      check("raw dump under the 20MB disk cap", rawSize <= 20 * 1024 * 1024, `${rawSize} bytes`);
     }
-    const sessions = await api("/api/session");
-    const children = (sessions.body?.data ?? []).filter(
-      (item) => (item.parentID ?? item.parent) === sessionID,
-    );
+    if (existsSync(join(dmDir, "checkpoint.md"))) {
+      const md = readFileSync(join(dmDir, "checkpoint.md"), "utf8");
+      check("no truncation record for a small session", !md.includes("已截断"));
+    }
+
+    console.log("\n-- compacting is checkpoint-only (native prompt runs unbundled)");
+    const debugLogAfterCompact = existsSync(join(LAB, "dm-debug.log"))
+      ? readFileSync(join(LAB, "dm-debug.log"), "utf8")
+      : "";
     check(
-      "ctx.session.create spawned a real child session on the engine",
-      children.length >= 1,
-      `${children.length} children of ${sessionID}; ids=${children.map((item) => item.id).join(",")}`,
+      "compacting hook set output.prompt never (checkpoint-only downgrade)",
+      /compaction: context=\d+ prompt=none/.test(debugLogAfterCompact),
+      debugLogAfterCompact.match(/compaction: context=\d+ prompt=\S+/g)?.join(" | ") ?? "no compaction note in debug log",
     );
-    if (spawnedSubSessionID) {
+    const retiredOnWire = requestLog.filter((r) => r.prefixText.includes(RETIRED_PROMPT_MARKER));
+    check(
+      "the retired structured compaction prompt appears on NO request",
+      retiredOnWire.length === 0,
+      `${retiredOnWire.length} requests still carry "${RETIRED_PROMPT_MARKER}"`,
+    );
+    const indexOnWire = requestLog.filter((r) => r.prefixText.includes(CHECKPOINT_INDEX_LINE));
+    check(
+      "the one-line checkpoint index reached the compaction call",
+      indexOnWire.length > 0,
+      `${indexOnWire.length} requests carry "${CHECKPOINT_INDEX_LINE}"`,
+    );
+
+    console.log("\n-- checkpoint disk cap rotation (CHECKPOINT_KEEP = 3 copies)");
+    const auditCount = () =>
+      existsSync(auditLog)
+        ? readFileSync(auditLog, "utf8").split("\n").filter((line) => line.includes(`"${sessionID}"`)).length
+        : 0;
+    const rotations = 4; // 4 compactions → 4 dumps written → exactly 3 may survive
+    for (let round = 2; round <= rotations; round++) {
+      await turn(`rotation filler turn ${round}`);
+      const more = await api(`/api/session/${sessionID}/compact`, { method: "POST", body: "{}" });
+      if (more.status !== 200) {
+        check(`compaction ${round} accepted`, false, String(more.status));
+        break;
+      }
+      await waitUntil(() => auditCount() >= round, 120_000, `compaction ${round} audit line`);
+      await sleep(2500); // capture finishes writing artifacts just before the event fires; settle anyway
+    }
+    const archiveDir = join(dmDir, "checkpoints");
+    const archives = existsSync(archiveDir)
+      ? readdirSync(archiveDir).filter((name) => name.endsWith(".raw.json"))
+      : [];
+    check(
+      "archive dir holds exactly keep-1 = 2 superseded dumps",
+      archives.length === 2,
+      JSON.stringify(archives.map((n) => n.slice(0, 40))),
+    );
+    const totalDumps = archives.length + (existsSync(join(dmDir, "checkpoint.raw.json")) ? 1 : 0);
+    check(
+      "current dump + archives = CHECKPOINT_KEEP (3 copies on disk)",
+      totalDumps === 3,
+      `${totalDumps} raw dumps on disk`,
+    );
+    for (const name of [...archives, "checkpoint.raw.json"]) {
+      const filePath = join(archiveDir, name);
+      const target = existsSync(filePath) ? filePath : join(dmDir, name);
+      if (!existsSync(target)) {
+        check(`surviving dump valid JSON: ${name.slice(0, 32)}`, false, "missing");
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(target, "utf8"));
+        check(`surviving dump valid JSON: ${name.slice(0, 32)}`, typeof parsed.sessionID === "string");
+      } catch (error) {
+        check(`surviving dump valid JSON: ${name.slice(0, 32)}`, false, String(error).slice(0, 120));
+      }
+    }
+
+    console.log("\n-- placeholder generator byte-idempotence (as shipped in dist)");
+    // placeholderFor is BUILT BUT NOT WIRED (destructive-clear trigger frozen),
+    // so it has no live-pipeline face — the honest artifact check is against
+    // the SHIPPED BUNDLE: the dist exports must carry the byte-idempotence
+    // guarantee the frozen infra promises (H9-Q4).
+    let placeholder = undefined;
+    try {
+      placeholder = await import(pathToFileURL(join(REPO, "dist", "index.js")).href);
+    } catch (error) {
+      check("dist/index.js importable with placeholder exports", false, String(error).slice(0, 200));
+    }
+    if (placeholder && typeof placeholder.placeholderFor === "function") {
+      const sample = {
+        tool: "bash",
+        callID: "call_e2e",
+        hash: placeholder.outputHash("e2e original bytes"),
+        originalPath: join(dmDir, ".tool-outputs", "bash-e2e.txt"),
+      };
+      const first = placeholder.placeholderFor(sample);
+      await sleep(50); // a clock read would shift bytes across this gap
+      let stable = true;
+      for (let i = 0; i < 50; i++) {
+        if (placeholder.placeholderFor(sample) !== first) {
+          stable = false;
+          break;
+        }
+      }
+      check("placeholderFor byte-idempotent over 50 re-renders spanning a clock gap", stable);
       check(
-        "the recorded sub-session is the engine's child session",
-        children.some((item) => item.id === spawnedSubSessionID),
-        `recorded=${spawnedSubSessionID} engine=${children.map((item) => item.id).join(",")}`,
+        "placeholderFor embeds no volatile bytes (no ISO timestamp)",
+        !/\d{4}-\d{2}-\d{2}T/.test(first),
+        first.slice(0, 120),
       );
+      check(
+        "placeholderFor carries the recovery path and deep_expand hash verbatim",
+        first.includes(sample.originalPath) && first.includes(`deep_expand("${sample.hash}")`),
+        first.slice(0, 120),
+      );
+      check(
+        "distinct stable input renders distinct bytes (identity carried)",
+        placeholder.placeholderFor({ ...sample, callID: "call_other" }) !== first,
+      );
+      // Two independent calls with value-identical args — the pure-function
+      // contract (syntactically distinct so noSelfCompare stays quiet).
+      const once = placeholder.originalDumpPath(projectDir, "bash", "x");
+      const again = placeholder.originalDumpPath(`${projectDir}`, "bash", "x");
+      check(
+        "originalDumpPath is a pure function of (project, tool, content)",
+        once === again,
+      );
+    } else if (placeholder) {
+      check("dist/index.js importable with placeholder exports", false, "placeholderFor not exported from dist");
     }
   } finally {
     cleanup();

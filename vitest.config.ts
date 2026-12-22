@@ -4,6 +4,10 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["tests/**/*.test.ts"],
+    // Isolate the documented compression env surface (DEEP_MEMORY_RETENTION_*,
+    // DEEP_MEMORY_COMPRESSION_AGENT, DEEP_MEMORY_CONSOLIDATION_AGENT) from the
+    // host machine so a configured developer/CI box does not fail the suite.
+    setupFiles: ["./tests/setup-env.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "json", "html"],

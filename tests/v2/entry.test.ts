@@ -1,25 +1,24 @@
 /**
- * Cache regression suite — batch D2 (0.15.0).
+ * Cache regression suite — batch D2 (0.15.0), updated for 0.17.
  *
- * The cache-friendly constraint (ocrc batch plan) demands three invariants,
- * all E5-evidenced on opencode v2.0.27 and pinned here as unit tests:
+ * The cache-friendly constraint (ocrc batch plan) demands these invariants,
+ * pinned here as unit tests:
  *
  *  1. IDEMPOTENCY: messages.transform applied twice to the same message
  *     array must produce zero further change after the first pass — every
  *     rewritten message costs exactly one cache miss, then the prefix is
  *     stable again.
- *  2. CONTEXT-HOOK SYNC SAFETY: the v2 adapter's context handler must be
- *     callable with zero awaits before its mutation completes (the v2 host
- *     does not await context-hook promises — E5 marker experiment).
- *  3. GOLDEN HASH: the system-transform injection payload is byte-stable
- *     across invocations when MEMORY.md is unchanged (97×1035B constant in
- *     the E5 live stack).
+ *  2. SYSTEM FACE STABILITY: the v2 context handler never touches
+ *     event.system (the memory injection face is gone), so the system part of
+ *     the provider prefix stays byte-identical whatever MEMORY.md does — and
+ *     tool definitions are byte-stable across host reloads.
+ *  3. NO INJECTION PAYLOAD: the v1 system.transform face no longer exists —
+ *     reintroducing a system injection would regress the 0.17 A-plan.
  */
 import { describe, expect, it, beforeEach } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
 import { v2Setup, buildV2Client } from "../../src/v2/entry.js";
 import { appendDebugLine } from "../../src/v2/debug-channel.js";
 import { mockV2Ctx } from "../helpers/mock-host.js";
@@ -56,13 +55,38 @@ describe("invariant 1 — messages.transform idempotency", () => {
         msgs.push({ info: { role: "tool" }, parts: [{ type: "tool-error", text: "E".repeat(300), state: { status: "error", error: "E".repeat(300) } }] });
       }
       msgs.push({ info: { role: "user" }, parts: [{ type: "text", text: "final question" }] });
+      // Messages the FIRST pass really rewrites (O17 error truncation is gone,
+      // so the fixture exercises the remaining declared paths):
+      // - a real `type:"tool"` error part with a >100-UTF-16-code-unit error
+      //   string in the cleanable zone (index 3, outside the first-3/last-8
+      //   window and older than 4 turns) — used to trigger O17 truncation; now
+      //   it is the byte-identity guard for the removed path;
+      // - a 100% harness-injected message in the zone (index 4) removed by
+      //   path 2, so the first pass is non-vacuous.
+      msgs.splice(3, 0, {
+        info: { role: "assistant" },
+        parts: [{ type: "tool", tool: "bash", callID: "c-err", state: { status: "error", error: "E".repeat(300), input: {} } }],
+      });
+      msgs.splice(4, 0, {
+        info: { role: "assistant" },
+        parts: [{ type: "text", text: "<system-reminder>injected noise</system-reminder>" }],
+      });
 
       const snap = () => JSON.stringify(msgs);
+      const before = snap();
       await msgT({}, { messages: msgs });
       const after1 = snap();
+      // The first pass MUST change something (path 2 removed the injected message).
+      expect(after1).not.toBe(before);
+      expect(after1).not.toContain("injected noise");
+      // O17 is removed: the >100-UTF-16-code-unit error string stays verbatim.
+      expect(after1).toContain("E".repeat(300));
+      expect(after1).not.toContain("... [truncated]");
+      // Decision text is never rewritten either (O19 remains gone).
+      expect(after1).toContain("<thinking>scratch 0</thinking>");
       await msgT({}, { messages: msgs });
       const after2 = snap();
-      // The first pass MAY change (denoise fires); the second MUST NOT.
+      // The second pass MUST NOT change anything.
       expect(after2).toBe(after1);
       // And a third pass keeps it stable too (convergence, not oscillation).
       await msgT({}, { messages: msgs });
@@ -73,17 +97,15 @@ describe("invariant 1 — messages.transform idempotency", () => {
   });
 });
 
-describe("invariant 2 — injected system block is byte-stable across turns", () => {
+describe("invariant 2 — system face stability", () => {
   const MEMORY = "# Project Memory\n\n## Gotchas\n- byte-stability anchor [2026-10-20]\n";
 
   /**
-   * 0.15.x asserted a *sync* context handler because the 2.0.27 spike found
-   * post-await mutations were lost. On 2.0.32 the host awaits the handler, so
-   * the invariant that matters is the cache one: an unchanged MEMORY.md must
-   * yield a byte-identical injected block, and a MEMORY.md write must move
-   * exactly one turn.
+   * 0.15.x injected a byte-stable MEMORY.md block into the system prompt; 0.17
+   * removed the memory layer, so the invariant is stronger: the context handler
+   * never touches event.system AT ALL — not even when MEMORY.md changes on disk.
    */
-  it("unchanged MEMORY.md → identical block; a write moves exactly one turn", async () => {
+  it("event.system stays byte-identical whatever MEMORY.md does", async () => {
     const project = tempProject();
     try {
       mkdirSync(join(project, ".deep-memory"), { recursive: true });
@@ -105,18 +127,13 @@ describe("invariant 2 — injected system block is byte-stable across turns", ()
       };
 
       const stable = await turn();
+      expect(stable).toBe(JSON.stringify([{ type: "text", text: "base prompt" }]));
       expect(await turn()).toBe(stable);
 
-      // A MEMORY.md write is the one legitimate change. Bump the clock so the
-      // mtime cache is guaranteed to notice, rather than relying on write
-      // ordering within the same millisecond.
+      // Even a MEMORY.md write moves nothing on the system face.
       await new Promise((resolve) => setTimeout(resolve, 20));
       writeFileSync(join(project, ".deep-memory", "MEMORY.md"), MEMORY + "- added line [2026-10-20]\n");
-      const changed = await turn();
-      expect(changed).not.toBe(stable);
-
-      const restabilized = await turn();
-      expect(restabilized).toBe(changed);
+      expect(await turn()).toBe(stable);
     } finally {
       rmSync(project, { recursive: true, force: true });
     }
@@ -129,9 +146,6 @@ describe("invariant 2 — injected system block is byte-stable across turns", ()
   it("tool definitions are byte-stable and identically ordered across host reloads", async () => {
     const project = tempProject();
     try {
-      mkdirSync(join(project, ".deep-memory"), { recursive: true });
-      writeFileSync(join(project, ".deep-memory", "MEMORY.md"), MEMORY);
-
       delete (globalThis as Record<string, unknown>)["__deepMemoryCachedHooks"];
       const first = mockV2Ctx({ directory: project });
       await v2Setup(first.ctx as never);
@@ -148,10 +162,10 @@ describe("invariant 2 — injected system block is byte-stable across turns", ()
   });
 });
 
-describe("invariant 3 — golden hash of the injection payload", () => {
+describe("invariant 3 — no injection payload exists anymore", () => {
   const MEMORY = "# Project Memory\n\n## Gotchas\n- golden line for hash stability [2026-10-15]\n";
 
-  it("system transform produces a byte-identical payload across invocations with unchanged MEMORY.md", async () => {
+  it("the v1 system.transform face is gone and nothing is ever appended to the system prompt", async () => {
     const project = tempProject();
     try {
       mkdirSync(join(project, ".deep-memory"), { recursive: true });
@@ -163,21 +177,22 @@ describe("invariant 3 — golden hash of the injection payload", () => {
         serverUrl: new URL("http://127.0.0.1:0/"),
         client: buildV2Client({}),
       });
-      const sysT = hooks["experimental.chat.system.transform"];
-      expect(sysT).toBeTruthy();
+      // The face itself must not exist — a reintroduced injection lands here.
+      expect(hooks["experimental.chat.system.transform"]).toBeUndefined();
 
-      const hashOf = async (): Promise<string> => {
-        const system = ["base system prompt"];
-        await sysT({ sessionID: "ses_gold" }, { system });
-        const payload = system.filter((s) => s !== "base system prompt").join("\n");
-        expect(payload.length).toBeGreaterThan(0); // injected something
-        return createHash("sha256").update(payload, "utf8").digest("hex");
+      // And through the v2 context handler: system in == system out.
+      const host = mockV2Ctx({ directory: project });
+      await v2Setup(host.ctx as never);
+      const context = host.handlerFor("session", "context")!;
+      const event = {
+        sessionID: "ses_gold",
+        agent: "build",
+        model: { id: "m", providerID: "p" },
+        system: [{ type: "text", text: "base system prompt" }],
+        messages: [],
       };
-      const h1 = await hashOf();
-      const h2 = await hashOf();
-      const h3 = await hashOf();
-      expect(h1).toBe(h2);
-      expect(h2).toBe(h3);
+      await context(event);
+      expect(event.system).toEqual([{ type: "text", text: "base system prompt" }]);
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

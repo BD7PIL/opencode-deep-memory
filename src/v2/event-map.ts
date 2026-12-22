@@ -7,8 +7,7 @@
  * `session.compaction.*` instead (verified against a live engine:
  * docs/research/v2-032-respike.md §4).
  *
- * Without this mapping the v2 bridge silently drops idle-triggered memory
- * consolidation (the primary consolidation path), compaction pressure
+ * Without this mapping the v2 bridge silently drops compaction pressure
  * calibration, the compaction audit log, and `session.deleted` cleanup.
  */
 import type { V2Event } from "./v2-types.js";

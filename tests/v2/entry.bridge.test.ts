@@ -23,22 +23,18 @@ function clearHookSingleton(): void {
 beforeEach(clearHookSingleton);
 
 describe("v2 bridge — tool registration", () => {
-  it("registers every v1 tool through tool.transform", async () => {
+  it("registers exactly the compression-surface tools through tool.transform", async () => {
     await withTempProject(async (project) => {
       const host = mockV2Ctx({ directory: project });
       await v2Setup(host.ctx as never);
 
       expect(host.registered.some((r) => r.face === "tool" && r.event === "transform")).toBe(true);
-      for (const name of [
-        "memory_search",
-        "memory_store",
-        "memory_forget",
-        "memory_expand",
-        "memory_topic",
-        "context_compress",
-        "deep_expand",
-      ]) {
+      for (const name of ["context_compress", "memory_expand", "deep_expand"]) {
         expect(host.toolRegistry.has(name), `${name} should be registered`).toBe(true);
+      }
+      // The memory layer is gone.
+      for (const gone of ["memory_search", "memory_store", "memory_forget", "memory_topic"]) {
+        expect(host.toolRegistry.has(gone), `${gone} must be gone`).toBe(false);
       }
     });
   });
@@ -49,11 +45,14 @@ describe("v2 bridge — tool registration", () => {
       await v2Setup(host.ctx as never);
 
       // v2 composes the LLM-facing name as `${namespace}_${name}`; the split
-      // exists so the frozen TOOL_HINT keeps referring to real tool names.
-      const search = host.toolRegistry.get("memory_search");
-      expect(search?.name).toBe("search");
-      expect((search?.options as { namespace?: string })?.namespace).toBe("memory");
-      expect((search?.options as { codemode?: boolean })?.codemode).toBe(false);
+      // reproduces the v1 names byte for byte.
+      const expand = host.toolRegistry.get("memory_expand");
+      expect(expand?.name).toBe("expand");
+      expect((expand?.options as { namespace?: string })?.namespace).toBe("memory");
+      expect((expand?.options as { codemode?: boolean })?.codemode).toBe(false);
+      const compress = host.toolRegistry.get("context_compress");
+      expect(compress?.name).toBe("compress");
+      expect((compress?.options as { namespace?: string })?.namespace).toBe("context");
     });
   });
 
@@ -62,15 +61,15 @@ describe("v2 bridge — tool registration", () => {
       const host = mockV2Ctx({ directory: project });
       await v2Setup(host.ctx as never);
 
-      const search = host.toolRegistry.get("memory_search") as {
+      const compress = host.toolRegistry.get("context_compress") as {
         input: { type?: string; properties?: Record<string, unknown>; required?: string[] };
         output: Record<string, unknown>;
       };
-      expect(search.input.type).toBe("object");
-      expect(Object.keys(search.input.properties ?? {}).sort()).toEqual(["limit", "query", "scope"]);
+      expect(compress.input.type).toBe("object");
+      expect(Object.keys(compress.input.properties ?? {}).sort()).toEqual(["keep_recent", "summary"]);
       // Fields carrying a default are optional on the wire.
-      expect(search.input.required).toEqual(["query"]);
-      expect(search.output).toBeTruthy();
+      expect(compress.input.required ?? []).toEqual([]);
+      expect(compress.output).toBeTruthy();
     });
   });
 
@@ -79,10 +78,10 @@ describe("v2 bridge — tool registration", () => {
       const host = mockV2Ctx({ directory: project });
       await v2Setup(host.ctx as never);
 
-      const search = host.toolRegistry.get("memory_search") as {
+      const expand = host.toolRegistry.get("memory_expand") as {
         execute: (input: unknown, ctx: unknown) => Promise<{ output: string }>;
       };
-      const result = await search.execute({ query: "nothing matches this" }, {});
+      const result = await expand.execute({ messageID: "no-such-message" }, {});
       expect(typeof result.output).toBe("string");
     });
   });
@@ -139,6 +138,41 @@ describe("v2 bridge — tool hooks", () => {
       rmSync(project, { recursive: true, force: true });
     }
   });
+
+  it("write-back: capped bytes land on the event result (content face first)", async () => {
+    const project = tempProject();
+    try {
+      const host = mockV2Ctx({ directory: project });
+      await v2Setup(host.ctx as never);
+      const handler = host.handlerFor("tool", "execute.after")!;
+
+      const bigOutput = Array.from({ length: 60 }, (_, i) => `noise line ${i}`).join("\n");
+      // A transient bash result with a content-array face (the normal engine shape).
+      const content = [{ type: "text", text: bigOutput }];
+      const result = { output: bigOutput, content };
+      await handler({
+        tool: "bash",
+        sessionID: "ses_wb",
+        id: "call_wb_1",
+        input: { command: "cat big.log" },
+        status: "completed",
+        result,
+      });
+
+      // The mutation must reach BOTH faces: the string face and the content
+      // array (normalizeContent prefers a non-empty content array, so a
+      // string-only write-back would be silently dropped by the engine).
+      expect(typeof result.output).toBe("string");
+      expect(result.output).toContain("deep_expand(");
+      expect(result.output.length).toBeLessThan(bigOutput.length);
+      expect((content[0] as { text: string }).text).toBe(result.output);
+      // Head/tail window: middle lines are gone, tail lines legitimately stay.
+      expect(result.output).toContain("noise line 55");
+      expect(result.output).not.toContain("noise line 30");
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("v2 bridge — event subscription", () => {
@@ -185,7 +219,7 @@ describe("v2 bridge — event subscription", () => {
 describe("v2 bridge — context handler", () => {
   const MEMORY = "# Memory\n\n## Gotchas\n- stable line [2026-10-20]\n";
 
-  it("awaits the v1 system transform and appends its payload as one system part", async () => {
+  it("leaves event.system untouched (the memory injection face is gone)", async () => {
     const project = tempProject();
     try {
       mkdirSync(join(project, ".deep-memory"), { recursive: true });
@@ -201,20 +235,16 @@ describe("v2 bridge — context handler", () => {
         system: [{ type: "text", text: "base prompt" }],
         messages: [],
       };
-      // v2 AWAITS the handler, so the result must be complete on return.
+      // v2 AWAITS the handler; 0.17 no longer appends any system part.
       await handler(event);
-      expect(event.system.length).toBe(2);
-      const injected = event.system[1] as { type: string; text: string };
-      expect(injected.type).toBe("text");
-      expect(injected.text).toContain("deep-memory");
-      // No explicit cache hint: auto-policy already breaks at the last system part.
-      expect((injected as { cache?: unknown }).cache).toBeUndefined();
+      expect(event.system.length).toBe(1);
+      expect((event.system[0] as { text: string }).text).toBe("base prompt");
     } finally {
       rmSync(project, { recursive: true, force: true });
     }
   });
 
-  it("produces a byte-identical system block across consecutive turns", async () => {
+  it("leaves the system prompt byte-identical across consecutive turns", async () => {
     const project = tempProject();
     try {
       mkdirSync(join(project, ".deep-memory"), { recursive: true });

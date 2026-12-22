@@ -2,7 +2,7 @@ import { tool } from "../shared/tool.js";
 import type { PluginState } from "../hooks/shared-state.js";
 import { buildCompressionPrompt } from "../compress/compression-prompt.js";
 import { probeAgent } from "../shared/agent-probe.js";
-import type { ConsolidationConfig } from "../shared/consolidation-config.js";
+import type { CompressionConfig } from "../shared/compression-config.js";
 
 type OpencodeClient = {
   session: {
@@ -17,7 +17,7 @@ type OpencodeClient = {
   };
 };
 
-export function createContextCompressTool(state: PluginState, client: unknown, projectPath: string, consolidation: ConsolidationConfig) {
+export function createContextCompressTool(state: PluginState, client: unknown, projectPath: string, compression: CompressionConfig) {
   const typedClient = client as OpencodeClient | undefined;
   return tool({
     description:
@@ -44,8 +44,9 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
         return {
           title: "Compression scheduled",
           output:
-            `Will compress messages older than the last ${keep} on next turn. ` +
-            `Tool outputs: bash/grep/glob → truncated head+tail; read of recently-edited files → marked outdated; ` +
+            `Will compress messages older than the last ${keep} on next turn ` +
+            `(the transform runs only once the session has more than 11 messages; below that the request stays pending). ` +
+            `New tool outputs are already capped at capture time; old read outputs of recently-edited files are marked outdated; ` +
             `other content → captured in your summary. Originals stored in CCR — call deep_expand("<hash>") to restore.`,
         };
       }
@@ -54,7 +55,7 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
         state.requestContentAwareCompression({ keepRecent: keep, summary: "" });
         return {
           title: "Compression scheduled (no subagent)",
-          output: "Subagent unavailable. Empty summary compression will be applied on next turn.",
+          output: "Subagent unavailable. Empty summary compression will be applied on next turn (once the session has more than 11 messages).",
         };
       }
 
@@ -78,12 +79,12 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
       // Agent precheck: on hosts without the configured agent the sub-session
       // would silently run the host default persona (v2 drops prompt-body
       // agent fields). Fall back to empty-summary compression instead.
-      const agentPresent = await probeAgent(typedClient, consolidation.agent);
+      const agentPresent = await probeAgent(typedClient, compression.agent);
       if (agentPresent === false) {
         state.requestContentAwareCompression({ keepRecent: keep, summary: "" });
         return {
           title: "Compression scheduled (no subagent)",
-          output: `Subagent agent "${consolidation.agent}" not available on this host. Empty summary compression will be applied on next turn.`,
+          output: `Subagent agent "${compression.agent}" not available on this host. Empty summary compression will be applied on next turn (once the session has more than 11 messages).`,
         };
       }
 
@@ -94,7 +95,7 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
           body: {
             parentID: sessionID,
             title: `Context Compression ${new Date().toISOString().slice(0, 10)}`,
-            agent: consolidation.agent,
+            agent: compression.agent,
             ...(model ? { model } : {}),
           },
           query: { directory: projectPath || context.directory },
@@ -115,7 +116,7 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
           path: { id: subID },
           body: {
             parts: [{ type: "text", text: prompt }],
-            agent: consolidation.agent,
+            agent: compression.agent,
             ...(model ? { model } : {}),
           },
         });
@@ -133,7 +134,7 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
       typedClient.tui.showToast({
         body: {
           title: "deep-memory",
-          message: `▣ deep-memory | context compression spawned (${consolidation.agent})`,
+          message: `▣ deep-memory | context compression spawned (${compression.agent})`,
           variant: "info",
           duration: 3000,
         },
@@ -143,7 +144,7 @@ export function createContextCompressTool(state: PluginState, client: unknown, p
         title: "Compression scheduled",
         output:
           `Subagent spawned to summarize ${cutoff} messages. ` +
-          `Compression will apply automatically when the subagent completes (usually next turn).`,
+          `Compression will apply automatically when the subagent completes (usually next turn; the transform runs once the session has more than 11 messages).`,
       };
     },
   });
