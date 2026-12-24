@@ -241,6 +241,13 @@ async function buildHooks(input: PluginInput, options?: unknown): Promise<Hooks>
       projectPath,
       logger: logger.for("compacting"),
       tracker,
+      // 0.17.1 byte-symmetry bridge: the SAME state/compression instances the
+      // messages.transform handler below receives — a detached state would let
+      // the compaction domain's transformed bytes diverge from the context
+      // domain's (CCR markers, edit tracking, pending compression are all
+      // state-shaped). See scripts/diagnose-compaction-symmetry.mjs.
+      state,
+      compression,
     }),
 
     "experimental.chat.messages.transform": createMessagesTransformHandler(

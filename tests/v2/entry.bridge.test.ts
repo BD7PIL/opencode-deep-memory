@@ -338,12 +338,24 @@ describe("v2 bridge — context handler", () => {
 });
 
 describe("v2 bridge — compaction mapping", () => {
-  it("appends the v1 context[] to event.system", async () => {
+  it("bridges the transform onto event.messages and rides the index line in the message stream (0.17.1)", async () => {
     const project = tempProject();
     try {
-      mkdirSync(join(project, ".deep-memory"), { recursive: true });
-      writeFileSync(join(project, ".deep-memory", "MEMORY.md"), "# Memory\n");
-      const host = mockV2Ctx({ directory: project });
+      const host = mockV2Ctx({
+        directory: project,
+        // The compacting handler captures via client.session.messages, which
+        // prefers the in-process context read face (buildV2Client).
+        session: {
+          async context() {
+            return {
+              data: [
+                { id: "m1", type: "user", text: "old question" },
+                { id: "m2", type: "assistant", content: [{ type: "text", text: "old answer" }] },
+              ],
+            };
+          },
+        },
+      });
       await v2Setup(host.ctx as never);
 
       const handler = host.handlerFor("session", "compaction")!;
@@ -358,14 +370,40 @@ describe("v2 bridge — compaction mapping", () => {
         ],
       };
       await handler(event);
-      // Appended, not prepended: appending keeps the harness template first and
-      // avoids moving the cached prefix.
-      expect(event.system[0]).toEqual({ type: "text", text: "compaction template" });
-      if (event.system.length > 1) {
-        const appended = event.system[event.system.length - 1] as { text: string };
-        expect(typeof appended.text).toBe("string");
-        expect(appended.text.length).toBeGreaterThan(0);
-      }
+
+      // 0.17.1: event.system is NEVER touched — the old system-tail push broke
+      // the provider cache prefix at the system boundary (cacheRead=0%).
+      expect(event.system).toEqual([{ type: "text", text: "compaction template" }]);
+
+      // The archive-index line rides the message stream tail: appended after
+      // the bridged prefix, so every byte before it stays cached-prefix.
+      expect(event.messages).toHaveLength(3);
+      const tail = event.messages[2] as { id?: string; role?: string; content?: Array<{ type: string; text: string }> };
+      expect(tail.role).toBe("user");
+      expect(tail.content?.[0]?.text).toContain("Prior conversation archived to");
+      expect(tail.content?.[0]?.text).toMatch(/checkpoint\.md$/);
+
+      // Handoff artifact intact: checkpoint.md written beside the dump.
+      expect(existsSync(join(project, ".deep-memory", "checkpoint.md"))).toBe(true);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("drops the context line instead of touching system when the event has no messages", async () => {
+    const project = tempProject();
+    try {
+      const host = mockV2Ctx({ directory: project });
+      await v2Setup(host.ctx as never);
+      const handler = host.handlerFor("session", "compaction")!;
+      const event = {
+        sessionID: "ses_nomsg",
+        system: [{ type: "text", text: "compaction template" }],
+      };
+      // Must not throw; system stays untouched (prefix integrity outranks the
+      // pointer — checkpoint.md stays discoverable via /checkpoint).
+      await expect(handler(event)).resolves.toBeUndefined();
+      expect(event.system).toEqual([{ type: "text", text: "compaction template" }]);
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

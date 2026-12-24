@@ -25,10 +25,10 @@ v2 differences worth knowing:
 - **No system-prompt injection.** The adapter registers no system-transform
   hook (the v1 `experimental.chat.system.transform` face no longer exists), so
   on the normal request path `event.system` is untouched and the system part
-  of the provider prefix is byte-identical. The one exception is the
-  compaction bridge below: it APPENDS the stable checkpoint index line to the
-  compaction request's `event.system` (appended, never prepended — the
-  harness template stays in place).
+  of the provider prefix is byte-identical — compaction included (0.17.1): the
+  compaction bridge no longer appends anything to `event.system`; the stable
+  checkpoint index line rides the compaction request's MESSAGE STREAM tail
+  instead (see the compaction hook section).
 - **Event names differ.** v2 emits no `session.compacted`; the adapter maps
   `session.compaction.started` → `session.compacted`, so pressure calibration and
   the compaction audit log keep working. (`session.execution.succeeded` is still
@@ -42,8 +42,12 @@ v2 differences worth knowing:
   face first, because the engine's `normalizeContent` ignores the `output` string
   when a content array is present (opencode `packages/core/src/tool/runtime.ts:388-394`).
 - **Compaction** is bridged via `ctx.session.hook("compaction")`. v2 hands over the
-  full message list, so checkpoint capture needs no client fetch, and the v1
-  `{context}` output is appended to `event.system`.
+  full message list, so checkpoint capture needs no client fetch. Since 0.17.1
+  the v1 handler also receives that list on its `messages` surface and runs the
+  SAME `messages.transform` pipeline over it (byte symmetry with the primary
+  requests — the compaction request's prefix is the cached transformed bytes,
+  not raw DB bytes), and the archive-index line is appended as a TAIL MESSAGE
+  of the stream; `event.system` stays untouched.
 - **Registration**: add it to the v2 `plugins` array pointing at a **directory** (the
   host resolves `<dir>/index.js` and ignores `package.json` main). A v2 engine also
   still reads the v1 `plugin` key, but `plugins` is the supported one.
@@ -87,7 +91,7 @@ Project links: [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md
 | **Compress** on demand (summary) | `context_compress(summary)` — main agent writes summary, applied next turn |
 | **Compress** on demand (subagent) | `context_compress()` — background subagent generates the summary |
 | **Checkpoint before compaction** | compacting hook → `checkpoint.md` + `checkpoint.raw.json` (20MB/file cap, newest-3 rotation) |
-| **Handoff context** | one stable index line (`Prior conversation archived to …`) — the native compaction prompt runs unbundled |
+| **Handoff context** | one stable index line (`Prior conversation archived to …`) as a compaction message-stream tail message (0.17.1) — the native compaction prompt runs unbundled |
 
 ## Cache discipline (why the cap lives in `tool.execute.after`)
 
@@ -283,10 +287,16 @@ guarantees):
   as the session grows, not a permanent 0. reeve rewriting after deep-memory
   would similarly re-order whose bytes are final without changing the cache
   mechanics.
-- **`compaction` hook**: deep-memory only appends one stable handoff line (the
-  checkpoint index); reeve never replaces the compaction prompt either, so the
-  two compose cleanly — ordering only affects the sequence of appended
-  strings.
+- **`compaction` hook**: deep-memory runs the same messages.transform pipeline
+  over the compaction request's message list (0.17.1 byte-symmetry bridge) and
+  appends one stable handoff line (the checkpoint index) as a tail message;
+  reeve never replaces the compaction prompt either, so the two compose
+  cleanly — ordering only affects the sequence of tail additions. One reeve
+  side check remains: if reeve rewrites the `subagent` TOOL DESCRIPTION only
+  in the context domain, the compaction request's tools bytes would diverge
+  from the cached prefix (tool definitions are part of the prefix per zhipuai);
+  reeve must cover the compaction path with the same rewrite or leave tools
+  untouched everywhere.
 
 > Scope note: this section is authoritative for deep-memory's own semantics.
 > `reeve/README.md` has a separately maintained「与 deep-memory 0.17 共存」
@@ -332,13 +342,15 @@ guarantees):
 ## Compaction hook
 
 On compaction (manual `/compact`, auto threshold, overflow) the hook is
-**checkpoint-only**: it never touches the compaction prompt and never
-re-injects content.
+**checkpoint-only + byte-symmetric** (0.17.1): it never touches the compaction
+prompt and never re-injects content.
 
 1. Capture the full conversation → `checkpoint.raw.json`, capped at 20MB per file, previous dumps rotated into `.deep-memory/checkpoints/`, only the newest 3 dumps kept on disk. Over-cap dumps keep the NEWEST messages (valid JSON + a `truncation` record inside); a single oversized message is clipped with the same surrogate-safe clip as tool output (including strings inside arrays), never clipping structural/identity fields (`info.id`, `info.role`, `part.type`, `part.tool`, `state.status`, `callID`, `sessionID`) — if a message cannot fit without touching them it is dropped whole instead.
 2. Extract heuristics (user intents, decisions, constraints, gotchas, file changes) **from the full in-memory list** — the disk cap never shapes extraction.
 3. Render + write `checkpoint.md` (with a one-line `已截断` + dump-pointer record when truncation happened).
-4. Push exactly one stable index line — `Prior conversation archived to <checkpoint.md path>` — as handoff context (原文索引). The native summary prompt runs unbundled: the former 1,397B structured-prompt replacement and the 5-file post-compact re-injection chain were removed with the 0.17 checkpoint-only downgrade.
+4. Hand over exactly one stable index line — `Prior conversation archived to <checkpoint.md path>` — as handoff context (原文索引). When the host exposes the compaction request's message list (`output.messages`; the v2 adapter bridges `event.messages` onto it), the hook FIRST runs the identical `messages.transform` pipeline over that list (0.17.1 byte-symmetry bridge — the provider implicit cache holds the TRANSFORMED bytes from the primary requests, so the compaction request must carry the same bytes or the prefix breaks; measured on a real auto-compaction 2026-12-24: unbridged prefix break at the system tail ≈ 131K tokens re-prefilled, first in-message break at message 8 ≈ 69K tokens), and then appends the index line as a TAIL MESSAGE of that stream — tail bytes are new bytes, so the cached prefix survives, and the summarizer still sees the pointer (the post-compaction context keeps knowing checkpoint.md exists and `deep_expand` can restore originals). On hosts without a message surface the line falls back to `output.context` per the v1 SDK contract. Known trade-off (H9 Q7): after the bridge the summarizer sees the capped/marked content — exactly what the primary requests showed the provider; the summary-quality impact is accepted and unmeasured. The native summary prompt runs unbundled: the former 1,397B structured-prompt replacement and the 5-file post-compact re-injection chain were removed with the 0.17 checkpoint-only downgrade.
+
+The symmetry measurement is repeatable: `npx tsx scripts/diagnose-compaction-symmetry.mjs` (offline probe over the last `checkpoint.raw.json`; prints offsets/counters/hashes only, never message content).
 
 No background LLM sessions, no fire-and-forget, no memory consolidation.
 

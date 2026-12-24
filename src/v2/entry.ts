@@ -287,23 +287,49 @@ export async function v2Setup(ctx: V2Ctx): Promise<() => void> {
 
     // ── "compaction": v2 hands over the full message list and the agent, so
     // the v1 handler needs no client fetch at all.
+    //
+    // 0.17.1 BYTE SYMMETRY (probe: scripts/diagnose-compaction-symmetry.mjs):
+    // the compaction request's message list is handed to the v1 handler on
+    // `output.messages` — the SAME surface shape the context hook above
+    // bridges — so the checkpoint-only handler can run the identical
+    // messages.transform pipeline over it (byte-identical to the context
+    // domain by construction) and append the archive-index line as a TAIL
+    // MESSAGE of the stream. The old `event.system.push(...)` is GONE: a
+    // system-tail line the primary requests never carry broke the provider
+    // cache prefix at the system boundary (measured cacheRead=0% on a real
+    // auto-compaction, 2026-12-24).
     if (compacting) {
       try {
         track(
           await sessionFaces.hook("compaction", async (event: V2CompactionEvent) => {
             try {
-              const out = { context: [] as string[], prompt: undefined as string | undefined };
+              const surface = Array.isArray(event?.messages) ? event.messages!.map(toV1Message) : undefined;
+              const out = {
+                context: [] as string[],
+                prompt: undefined as string | undefined,
+                messages: surface,
+              };
               await (compacting as unknown as (i: unknown, o: unknown) => Promise<void>)(
                 { sessionID: event?.sessionID },
                 out,
               );
-              note(`compaction: context=${out.context.length} prompt=${out.prompt ? out.prompt.length + "B" : "none"}`);
-              if (Array.isArray(event?.system) && out.context.length > 0) {
-                // Appended, not prepended: v1 documents these as additional
-                // context for the compaction prompt, and appending keeps the
-                // harness template (and its cache prefix) in place.
-                event.system.push({ type: "text", text: out.context.join("\n") });
+              if (surface) {
+                // Array-level changes (O16 removals, summary insert, the
+                // appended index line) are observable only after this
+                // write-back; in-place part edits landed through the shared
+                // array reference inside toV1Message already.
+                event.messages = fromV1Messages(out.messages!);
+              } else if (out.context.length > 0) {
+                // No message surface → no prefix-safe channel on this event.
+                // The line is DROPPED rather than pushed onto event.system:
+                // prefix integrity outranks the pointer, and checkpoint.md
+                // stays discoverable via /checkpoint + recovery surfaces.
+                note(`compaction: ${out.context.length} context line(s) dropped (no messages surface on event)`);
               }
+              note(
+                `compaction: messages=${Array.isArray(event?.messages) ? event.messages!.length : "n/a"} ` +
+                  `context=${out.context.length} prompt=${out.prompt ? out.prompt.length + "B" : "none"}`,
+              );
             } catch (e) {
               note("compaction handler failed: " + errmsg(e));
             }

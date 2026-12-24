@@ -1,3 +1,49 @@
+# 0.17.1 — compaction byte symmetry (candidate, unreleased)
+
+One fix: the compaction request now carries the SAME transformed bytes the
+primary requests carry, and the archive-index line stopped breaking the
+provider prompt-cache prefix at the system tail.
+
+### Fixed
+
+- **Compaction↔context byte symmetry (0.17.1 bridge)**: the compacting hook ran
+  checkpoint-only — the compaction request went out with the RAW database
+  bytes plus one `Prior conversation archived to …` line pushed onto the
+  compaction request's `event.system` (v2 bridge). The zhipuai implicit cache
+  caches the TRANSFORMED bytes of the primary requests
+  (`experimental.chat.messages.transform`), so the prefix broke at the system
+  tail — measured on a real auto-compaction (2026-12-24,
+  `ses_d59de81edffeQ2hgA4s6SGhFIq`, 24 messages): first divergence at system
+  byte 11, re-prefill ≈ **130,884 tokens (cacheRead=0%)**; the unbridged
+  messages alone diverged from message 8 onward (≈ 69,497 tokens). Now:
+  - the hook runs the **identical** `messages.transform` pipeline over the
+    compaction request's message list (`output.messages`; the v2 adapter
+    bridges `event.messages` onto it — same shared PluginState, same
+    compression config, byte-identical by construction), and
+  - the index line is appended as a **tail MESSAGE of that stream** instead of
+    a system line: tail bytes are new bytes, so the cached prefix survives,
+    and the summarizer still sees the pointer (post-compaction context keeps
+    knowing checkpoint.md exists and `deep_expand` restores originals).
+    Post-fix probe: prefix zero-diff, first divergence = the 147 B tail line
+    (≈ 37 token of NEW bytes, no re-prefill).
+  - Hosts without a message surface (v1 SDK `{context, prompt}` only) keep the
+    old `output.context` fallback.
+  - Known trade-off (H9 Q7): after the bridge the compaction summarizer sees
+    the capped/marked content — exactly what the primary requests showed the
+    provider; summary-quality impact accepted and unmeasured (H8-D3
+    spot-check remains the follow-up).
+- Repeatable measurement: `npx tsx scripts/diagnose-compaction-symmetry.mjs`
+  (offline probe over the last `checkpoint.raw.json`; prints
+  offsets/counters/hashes only, never message content). Core primitives in
+  `scripts/compaction-symmetry-lib.ts`, pinned by tests on a synthetic fixture.
+
+### Not covered here (follow-up)
+
+- reeve-side tool-description symmetry: if reeve rewrites the `subagent` tool
+  description only in the context domain, the compaction request's tools bytes
+  diverge from the cached prefix (tool definitions are prefix material per
+  zhipuai). That check belongs to the reeve repo.
+
 # 0.17.0 — D1 + D2 batches (memory layer out; cap at capture time; compression-layer alignment)
 
 One release, two batches plus one documentation note (the host-panel

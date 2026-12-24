@@ -1,6 +1,6 @@
 {
   "name": "@bd7pil/opencode-deep-memory",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Rule-based context cleanup + recoverable compression for OpenCode (v1 and v2) — zero runtime dependencies.",
   "type": "module",
   "main": "dist/index.js",
@@ -36,7 +36,8 @@
     "verify:release": "npm run verify && npm run e2e:v2",
     "prepublishOnly": "npm run build",
     "e2e:v2": "node scripts/e2e-v2-lab.mjs",
-    "measure:summary-placement": "tsx scripts/measure-summary-placement.mts"
+    "measure:summary-placement": "tsx scripts/measure-summary-placement.mts",
+    "diagnose:compaction-symmetry": "npx tsx scripts/diagnose-compaction-symmetry.mjs"
   },
   "keywords": [
     "opencode",
