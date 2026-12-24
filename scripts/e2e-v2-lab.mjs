@@ -677,8 +677,8 @@ async function main() {
       : "";
     check(
       "compacting hook set output.prompt never (checkpoint-only downgrade)",
-      /compaction: context=\d+ prompt=none/.test(debugLogAfterCompact),
-      debugLogAfterCompact.match(/compaction: context=\d+ prompt=\S+/g)?.join(" | ") ?? "no compaction note in debug log",
+      /compaction: (?:messages=\S+ )?context=\d+ prompt=none/.test(debugLogAfterCompact),
+      debugLogAfterCompact.match(/compaction: (?:messages=\S+ )?context=\d+ prompt=\S+/g)?.join(" | ") ?? "no compaction note in debug log",
     );
     const retiredOnWire = requestLog.filter((r) => r.prefixText.includes(RETIRED_PROMPT_MARKER));
     check(

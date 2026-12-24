@@ -1,4 +1,4 @@
-# 0.17.1 — compaction byte symmetry (candidate, unreleased)
+# 0.17.1 — 2026-12-24 — compaction byte symmetry
 
 One fix: the compaction request now carries the SAME transformed bytes the
 primary requests carry, and the archive-index line stopped breaking the
@@ -36,6 +36,11 @@ provider prompt-cache prefix at the system tail.
   (offline probe over the last `checkpoint.raw.json`; prints
   offsets/counters/hashes only, never message content). Core primitives in
   `scripts/compaction-symmetry-lib.ts`, pinned by tests on a synthetic fixture.
+- Test-gate sync: the `e2e:v2` assertion for the checkpoint-only downgrade
+  now accepts the new compaction note shape
+  (`compaction: messages=N context=0 prompt=none`) that the bridge introduced
+  — the old regex (`compaction: context=…`) matched nothing post-bridge and
+  failed the gate against the fixed build.
 
 ### Not covered here (follow-up)
 
@@ -43,6 +48,22 @@ provider prompt-cache prefix at the system tail.
   description only in the context domain, the compaction request's tools bytes
   diverge from the cached prefix (tool definitions are prefix material per
   zhipuai). That check belongs to the reeve repo.
+
+## Cache-metric notes（缓存口径说明）
+
+Two clarifications on how the host panel's cache-hit-rate reads after this
+release, both owner-ratified and already documented in the README
+(Cache discipline):
+
+- **Post-compaction dip is expected.** After a compaction the first request's
+  cache hit legitimately drops to double digits — the summarized prefix
+  replaces the original bytes, a real miss — then rebuilds to 99%+ within
+  minutes as implicit caching re-covers the new prefix. Expected behavior,
+  not a regression.
+- **Panel hit rates are rounded for display.** On providers that report no
+  cache-write field (e.g. zhipuai), a step at 99.5%+ true hit rate displays
+  as 100%; per-request incremental tokens (new tool/user messages) always
+  count as uncached. The metric measures reuse of the byte-stable prefix.
 
 # 0.17.0 — D1 + D2 batches (memory layer out; cap at capture time; compression-layer alignment)
 
