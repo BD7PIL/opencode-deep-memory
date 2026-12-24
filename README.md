@@ -2,9 +2,9 @@
 
 > Rule-based context cleanup + recoverable compression for [OpenCode](https://github.com/anomalyco/opencode) — zero runtime dependencies.
 
-**0.17.0-alpha (compression-focused build):** the memory layer is removed. What stays is exactly the part the 2026 evidence supports (context-manager survey + cache-preserving compression deep-dive, archived in the project's evidence notes): deterministic noise reduction, a capture-time output cap that structurally preserves the provider prompt-cache prefix, agent-initiated compression, and a size-capped, rotated checkpoint dump that keeps originals recoverable.
+**0.17.0 (compression-focused build):** the memory layer is removed. What stays is exactly the part the 2026 evidence supports (context-manager survey + cache-preserving compression deep-dive, archived in the project's evidence notes): deterministic noise reduction, a capture-time output cap that structurally preserves the provider prompt-cache prefix, agent-initiated compression, and a size-capped, rotated checkpoint dump that keeps originals recoverable.
 
-Removed in 0.17.0-alpha: `memory_search` / `memory_store` / `memory_forget` / `memory_topic` tools, the BM25 index (`MEMORY.md`), idle/compaction memory-consolidation sub-sessions, the first-turn auto-search whisper, threshold/emergency/post-compact nudges, and the `system.transform` injection of MEMORY.md + TOOL_HINT. If you relied on those, stay on 0.16.x — cross-session memory now belongs to the host's own memory features.
+Removed in 0.17.0: `memory_search` / `memory_store` / `memory_forget` / `memory_topic` tools, the BM25 index (`MEMORY.md`), idle/compaction memory-consolidation sub-sessions, the first-turn auto-search whisper, threshold/emergency/post-compact nudges, and the `system.transform` injection of MEMORY.md + TOOL_HINT. If you relied on those, stay on 0.16.x — cross-session memory now belongs to the host's own memory features.
 
 ## opencode v2 support
 
@@ -216,6 +216,12 @@ engine's own compaction
 (`packages/core/src/session/compaction.ts:1290-1298`), so astral
 characters — emoji, rare CJK extension ideographs — are never split into lone
 surrogates (中文不劈半).
+
+One semantics note for the host panel: once compression / checkpoint paths
+are in effect, the panel's cache-hit-rate measures reuse of the parts this
+plugin did NOT rewrite. In long sessions the owner-accepted rewriting paths
+(e.g. the G9 proactive-expansion annotation) can lower that hit rate —
+expected behavior, not a regression.
 
 ## 与 reeve 共存
 

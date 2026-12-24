@@ -5,7 +5,7 @@ cleanup and recoverable compression: a capture-time output cap that preserves
 the provider prompt-cache prefix, per-turn pruning with a redrawn boundary,
 agent-initiated compression, and a size-capped, rotated checkpoint dump that
 keeps originals recoverable. The memory layer (`MEMORY.md`, hybrid retrieval,
-consolidation) was removed in 0.17.0-alpha. It supports both opencode v1 and v2.
+consolidation) was removed in 0.17.0. It supports both opencode v1 and v2.
 
 ## Setup
 

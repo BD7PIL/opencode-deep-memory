@@ -1,7 +1,8 @@
-# 0.17.0-alpha — D1 + D2 batches (memory layer out; cap at capture time; compression-layer alignment)
+# 0.17.0 — D1 + D2 batches (memory layer out; cap at capture time; compression-layer alignment)
 
-One release, two batches. They are subsections below so version-header
-extractors see a single 0.17.0-alpha entry.
+One release, two batches plus one documentation note (the host-panel
+cache-hit-rate semantics, at the bottom). They are subsections below so
+version-header extractors see a single 0.17.0 entry.
 
 ## D1 batch — strip the memory layer, move the cap to capture time
 
@@ -185,6 +186,18 @@ extractors see a single 0.17.0-alpha entry.
   (always-zero since the memory-layer strip) and
   `toolOutputCompressed` / `ccrStored` (their only producer was the removed
   per-turn cap).
+
+## Doc note — host-panel cache-hit-rate semantics
+
+Once the compression / checkpoint paths are in effect, the cache-hit-rate
+shown in the host panel measures the reuse of the parts this plugin did NOT
+rewrite — not the session's overall prefix reuse. In long sessions the
+owner-accepted rewriting paths (the injected-noise removal, the G9
+proactive-expansion annotation, `context_compress` applications — each the
+declared exceptions in the CACHE DISCIPLINE list above) fire on their own
+events and invalidate the cached prefix from the first changed message
+onward, so the panel's hit rate can drop in exactly the sessions the plugin
+is doing its job. That is expected behavior, not a regression.
 
 # 0.16.14 — the pin no longer trusts reasoning parts to survive
 

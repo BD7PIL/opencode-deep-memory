@@ -1,6 +1,6 @@
 {
   "name": "@bd7pil/opencode-deep-memory",
-  "version": "0.17.0-alpha",
+  "version": "0.17.0",
   "description": "Rule-based context cleanup + recoverable compression for OpenCode (v1 and v2) — zero runtime dependencies.",
   "type": "module",
   "main": "dist/index.js",
