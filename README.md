@@ -223,6 +223,16 @@ plugin did NOT rewrite. In long sessions the owner-accepted rewriting paths
 (e.g. the G9 proactive-expansion annotation) can lower that hit rate —
 expected behavior, not a regression.
 
+Two measured observations on how that metric behaves in practice: after a
+compaction, the first request's cache hit rate legitimately drops to double
+digits — the summarized prefix replaces the original bytes, a real miss —
+then rebuilds to 99%+ within minutes as implicit caching re-covers the new
+prefix. That dip is expected behavior, not a bug. And host panels round
+per-step hit rates for display: on providers that report no cache-write
+field (e.g. zhipuai), a step at 99.5%+ true hit rate displays as 100%. The
+metric measures reuse of the byte-stable prefix; the per-request incremental
+tokens (new tool/user messages) always count as uncached.
+
 ## 与 reeve 共存
 
 [reeve](https://github.com/anomalyco/reeve) 0.5.0 registers hooks on the same
