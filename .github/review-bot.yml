@@ -1,0 +1,17 @@
+# Canonical defaults for the per-repo .github/review-bot.yml.
+# Flat `key: value` YAML, scalars only (list values comma-separated) — the
+# review workflow parses this shape with a flat awk parser. The onboarding
+# script seeds each repository's config from this file with visibility-
+# specific overrides (private repos default to language: zh-CN).
+#
+# Model note: `deepseek/deepseek-chat` does not exist in the pinned CLI's
+# registry; `deepseek/deepseek-flash` was verified against the installed CLI's
+# model list at Batch 0. Alternative (also verified): deepseek/deepseek-v4-pro.
+language: en
+daily_cap: 15
+hygiene_lane: on
+hygiene_severity_floor: high
+skip_dependabot: false
+guidance_paths: AGENTS.md
+model: deepseek/deepseek-flash
+timeout_minutes: 25
